@@ -91,38 +91,44 @@ namespace PowerhousePNW.Netfix
             _splashForm = new Form
             {
                 Text = "Netfix \u2014 Starting Network Discovery Engine...",
-                Size = new Size(460, 210),
+                Size = new Size(520, 290),
                 StartPosition = FormStartPosition.CenterScreen,
                 FormBorderStyle = FormBorderStyle.None,
-                BackColor = Color.FromArgb(2, 6, 23),
+                BackColor = Color.FromArgb(5, 11, 22),
                 ForeColor = Color.FromArgb(248, 250, 252),
                 Icon = icon,
                 TopMost = true
             };
 
-            var titleLabel = new Label
+            string splashImgPath = Path.Combine(_appBaseDir, "Assets", "SplashScreen.png");
+            if (File.Exists(splashImgPath))
             {
-                Text = "NETFIX // POWERHOUSE PNW",
-                Font = new Font("Segoe UI", 14, FontStyle.Bold),
-                ForeColor = Color.FromArgb(56, 189, 248),
-                AutoSize = false,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Dock = DockStyle.Top,
-                Height = 75
-            };
+                try
+                {
+                    var pic = new PictureBox
+                    {
+                        Image = Image.FromFile(splashImgPath),
+                        SizeMode = PictureBoxSizeMode.Zoom,
+                        Dock = DockStyle.Top,
+                        Height = 230
+                    };
+                    _splashForm.Controls.Add(pic);
+                }
+                catch { }
+            }
 
             var subLabel = new Label
             {
-                Text = "Starting local LAN scanner & topology engine...\n100% Local Telemetry \u2022 AES-256-GCM Vault",
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
+                Text = "Starting local LAN scanner & topology engine...  (100% Local Telemetry \u2022 AES-256-GCM Vault)",
+                Font = new Font("Segoe UI", 9.0f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(148, 163, 184),
                 AutoSize = false,
-                TextAlign = ContentAlignment.TopCenter,
-                Dock = DockStyle.Fill
+                TextAlign = ContentAlignment.MiddleCenter,
+                Dock = DockStyle.Bottom,
+                Height = 50
             };
 
             _splashForm.Controls.Add(subLabel);
-            _splashForm.Controls.Add(titleLabel);
             _splashForm.Show();
             Application.DoEvents();
         }
