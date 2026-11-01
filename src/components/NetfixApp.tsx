@@ -14,6 +14,7 @@ interface NetfixAppProps {
 export function NetfixApp({ initialSnapshot }: NetfixAppProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(initialSnapshot);
   const [selectedNodeId, setSelectedNodeId] = useState<string>('node-gateway');
+  const [scanning, setScanning] = useState(false);
 
   useEffect(() => {
     const es = new EventSource('/api/stream');
@@ -63,11 +64,18 @@ export function NetfixApp({ initialSnapshot }: NetfixAppProps) {
   };
 
   const handleManualRefresh = async () => {
-    const res = await fetch('/api/snapshot');
-    if (res.ok) {
-      setSnapshot(await res.json());
+    setScanning(true);
+    try {
+      const res = await fetch('/api/snapshot?rescan=1');
+      if (res.ok) {
+        setSnapshot(await res.json());
+      }
+    } finally {
+      setScanning(false);
     }
   };
+
+  const clientCount = snapshot.nodes.filter((n) => n.layer === 'client').length;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -119,21 +127,19 @@ export function NetfixApp({ initialSnapshot }: NetfixAppProps) {
             <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg text-slate-300">
               <Server className="w-3.5 h-3.5 text-emerald-400" />
               <span>
-                Auth&apos;d Nodes:{' '}
-                {
-                  snapshot.nodes.filter((n) => n.authStatus === 'authenticated')
-                    .length
-                }
-                /{snapshot.nodes.length}
+                LAN Clients: {clientCount} ({snapshot.nodes.length} Nodes)
               </span>
             </div>
             <button
               type="button"
+              disabled={scanning}
               onClick={handleManualRefresh}
-              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-lg text-slate-200 transition"
+              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-lg text-slate-200 transition disabled:opacity-60"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Rescan LAN
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${scanning ? 'animate-spin text-sky-400' : ''}`}
+              />
+              {scanning ? 'Scanning LAN...' : 'Rescan LAN'}
             </button>
           </div>
         </header>

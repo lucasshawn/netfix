@@ -37,51 +37,50 @@ const LAYER_ORDER: {
     layer: 'isp',
     label: 'Level 1 • ISP (Internet Service Provider)',
     explanation:
-      'This is the outside internet line coming into your house from your provider. Every website, video stream, and online game enters and leaves through this connection.',
+      'This is the outside internet line coming into your building from your provider. Every website, video stream, and online game enters and leaves through this connection.',
     source:
-      'Discovered automatically via Traceroute Hop #2 (50.35.64.1) and UPnP External WAN IP query on your gateway.',
+      'Discovered automatically via Traceroute Hop #2 and UPnP External WAN IP query on your gateway.',
     action:
-      'If this layer shows high lag (ms) or packet loss even when nobody in your house is downloading anything, the problem is outside your home on your ISP’s lines—restart your fiber ONT/modem or contact your ISP.',
+      'If this layer shows high lag (ms) or packet loss even when nobody on your network is downloading anything, the problem is outside on your ISP’s lines—restart your modem/ONT or contact your ISP.',
   },
   {
     layer: 'gateway',
     label: 'Level 2 • Main WAN Gateway',
     explanation:
-      'Your Gateway (192.168.68.1) is the "front door" between your outside ISP line and your home network. Because all internet traffic squeezes through this single box, it is the #1 place where internet bottlenecks and "bufferbloat" traffic jams happen.',
+      'Your Gateway is the "front door" between your outside ISP line and your local LAN. Because all internet traffic squeezes through this single box, it is the #1 place where internet bottlenecks and "bufferbloat" traffic jams happen.',
     source:
-      'Discovered via your system Default Gateway route and live UPnP IGD queries to http://192.168.68.1:1900/rootDesc.xml.',
+      'Discovered via your system Default Gateway route and live UPnP IGD queries.',
     action:
       'If this box glows amber/red, a big download is clogging the doorway. Turn on QoS (Smart Traffic Prioritization) so video calls and browsing don’t get stuck waiting behind large downloads.',
   },
   {
     layer: 'router',
-    label: 'Level 3 • Core Mesh Router (Root of Home LAN)',
+    label: 'Level 3 • Core Router (Root of Local LAN)',
     explanation:
-      'The traffic director inside your home. It assigns local 192.168.68.x IP addresses to your devices and branches out to your Wi-Fi Mesh satellites (.68 & .70) and Sonos Boost / Wired Switch (.59).',
+      'The traffic director inside your network. It assigns local IP addresses to your devices and routes packets across your active subnet.',
     source:
-      'Detected from your local subnet gateway and ARP/UPnP device descriptors.',
-    action:
-      'All branches below split off from this core router.',
+      'Detected from your active subnet gateway and ARP/UPnP device descriptors.',
+    action: 'All discovered LAN infrastructure and client devices hang below this core router.',
   },
   {
     layer: 'switch',
-    label: 'Level 4 • Distribution Branches (Wi-Fi Mesh vs. SonosNet & Wired)',
+    label: 'Level 4 • Discovered Infrastructure (Switches / Mesh APs)',
     explanation:
-      'These devices spread your network across rooms—either through 5 GHz Wi-Fi Mesh satellites (.68, .70) or the dedicated SonosNet 2412 MHz / Wired switch branch (.59).',
+      'Standalone wireless mesh access points, bridges, or managed switches discovered on your LAN.',
     source:
-      'Discovered via local LAN ARP cache inspection, MAC vendor lookup, and UPnP ZoneGroupTopology.',
+      'Discovered via UPnP device descriptors, mesh control ports, and IEEE MAC OUI fingerprinting.',
     action:
-      'Each branch below groups the exact client devices connected through that distribution node.',
+      'Shown whenever standalone switches, bridges, or mesh APs are detected on your subnet.',
   },
   {
     layer: 'client',
-    label: 'Level 5 • Connected Home Devices (Clients)',
+    label: 'Level 5 • Discovered LAN Devices (Clients)',
     explanation:
-      'The computers, phones, smart TVs, speakers (Sonos), and printers currently active on your 192.168.68.x home network.',
+      'All computers, phones, smart TVs, security cameras, smart speakers, and appliances currently active on your local network.',
     source:
-      'Discovered live from the Windows host ARP neighbor table (arp -a) and matched against IEEE MAC hardware manufacturer prefixes.',
+      'Discovered live by the built-in Netfix LAN scanner across your active subnet.',
     action:
-      'Click any device to inspect its IP address, response time (ms), and current download/upload activity.',
+      'Click any device to inspect its IP address, MAC vendor, open services, response time (ms), and current download/upload activity.',
   },
 ];
 
@@ -223,12 +222,36 @@ export function TopologyMap({
   );
   const clientNodes = nodes.filter((n) => n.layer === 'client');
 
+  const gatewayTitle =
+    gatewayNode?.name.split(' • ')[0] || 'Primary WAN Gateway';
+  const gatewayIp = gatewayNode?.ip || routerNode?.ip || '—';
+  const routerIp = routerNode?.ip || gatewayIp;
+  const subnetLabel = String(
+    routerNode?.metadata?.subnet ||
+      (routerIp !== '—'
+        ? `${routerIp.split('.').slice(0, 3).join('.')}.0/24`
+        : 'Local Subnet')
+  );
+
   const toggleBranch = (branchId: string) => {
     setCollapsedBranches((prev) => ({
       ...prev,
       [branchId]: !prev[branchId],
     }));
   };
+
+  // Build dynamic tree branches from discovered infrastructure nodes OR direct router client groups
+  const directRouterClients = clientNodes.filter(
+    (c) =>
+      c.parentId === routerNode?.id ||
+      !distributionNodes.some((d) => d.id === c.parentId)
+  );
+  const directMediaClients = directRouterClients.filter(
+    (c) => c.metadata?.category !== 'iot_camera'
+  );
+  const directIotClients = directRouterClients.filter(
+    (c) => c.metadata?.category === 'iot_camera'
+  );
 
   return (
     <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 flex flex-col justify-between min-h-[680px]">
@@ -237,17 +260,20 @@ export function TopologyMap({
         <div>
           <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1">
             <span>
-              Network Hierarchy Tree (ISP → Gateway → Branches → Clients)
+              Discovered Network Hierarchy (ISP → Gateway → Router →{' '}
+              {clientNodes.length} Clients)
             </span>
             <InfoTooltip
-              title="How to Read This Network Hierarchy Tree"
-              explanation="Your internet enters at the top from your ISP (Level 1), passes through your Main TP-Link Deco X60 Gateway & Core Router (Levels 2 & 3 at 192.168.68.1), and then splits into two physical distribution branches (Level 4): the 5 GHz Wi-Fi Mesh branch (.68 & .70) on the left, and the SonosNet 2412 MHz / Wired Switch branch (.59) on the right. Every connected device (Level 5) hangs directly underneath the branch it talks through."
-              source="Built automatically from Traceroute hops, UPnP IGD (192.168.68.1:1900), Sonos ZoneGroupTopology (192.168.68.59:1400), and ARP MAC tables."
-              action="Click any node in the tree to inspect it in the right sidebar, or click a branch header to collapse/expand its connected devices."
+              title="How to Read This Dynamic Network Hierarchy Tree"
+              explanation={`Built 100% from live network discovery on ${subnetLabel}: Level 1 is your upstream ISP hop, Levels 2 & 3 represent your discovered Gateway (${gatewayIp}) and Core Router (${routerIp}), followed by any discovered switches/mesh APs and ${clientNodes.length} active client endpoints.`}
+              source="Discovered dynamically via OS routing table, Traceroute, ARP neighbor cache, SSDP/UPnP XML descriptors, TCP service probes, reverse DNS, and IEEE MAC OUI lookup."
+              action="Click any node in the tree to inspect it in the right sidebar, or click a group header to collapse/expand its connected devices."
             />
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Parent → Child tree showing exactly which router, mesh AP, or Sonos Boost each device connects through
+            Live auto-discovered topology on subnet{' '}
+            <span className="font-mono text-sky-400">{subnetLabel}</span> •{' '}
+            {clientNodes.length} active LAN devices
           </p>
         </div>
 
@@ -302,27 +328,27 @@ export function TopologyMap({
                 onSelect={() => onSelectNode(ispNode.id)}
                 badgeText="WAN UPLINK"
               />
-              {/* Trunk connector L1 -> L2 */}
               <div className="flex flex-col items-center">
                 <div className="w-0.5 h-3.5 bg-emerald-400/70" />
                 <div className="text-[10px] font-mono text-emerald-300 bg-slate-950 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                  ↓ {ispNode.rxMbps} Mbps WAN Coax/Fiber
+                  ↓ {ispNode.rxMbps} Mbps WAN Uplink
                 </div>
                 <div className="w-0.5 h-3.5 bg-sky-400/70" />
               </div>
             </div>
           )}
 
-          {/* LEVEL 2 & 3: MAIN DECO X60 (GATEWAY + CORE ROUTER) */}
+          {/* LEVEL 2 & 3: GATEWAY + CORE ROUTER */}
           <div className="flex flex-col items-center w-full">
             <div className="text-[10px] uppercase tracking-wider text-sky-400 font-semibold mb-1 flex items-center gap-1">
               <span>
-                Levels 2 &amp; 3 • Main TP-Link Deco X60 (Gateway + Core Mesh Router)
+                Levels 2 &amp; 3 • {gatewayTitle} (Gateway {gatewayIp} → Router{' '}
+                {routerIp})
               </span>
               <InfoTooltip
-                title="Main Deco X60 (192.168.68.1)"
-                explanation="Your main TP-Link Deco X60 unit at 192.168.68.1 acts as both your WAN Gateway (holding your public IP 50.35.70.90) and your Core Mesh Router."
-                source="Auto-discovered via Traceroute Hop #1 (192.168.68.1) and UPnP IGD rootDesc.xml."
+                title={`${gatewayTitle} (${gatewayIp})`}
+                explanation={`Discovered default gateway (${gatewayIp}) and core router (${routerIp}) serving subnet ${subnetLabel}.`}
+                source={`Auto-discovered via OS routing table, Traceroute, and UPnP IGD.`}
                 action="Click either role card below to inspect WAN bottleneck metrics or router settings."
                 align="center"
               />
@@ -341,7 +367,11 @@ export function TopologyMap({
               {gatewayNode && routerNode && (
                 <div className="flex items-center gap-2 text-[10px] font-mono text-slate-400">
                   <span className="w-0.5 h-2.5 bg-sky-400/60 inline-block" />
-                  <span>Internal SoC Routing Fabric (192.168.68.1)</span>
+                  <span>
+                    {gatewayIp === routerIp
+                      ? `Internal Routing Fabric (${routerIp})`
+                      : `Routed Link (${gatewayIp} → ${routerIp})`}
+                  </span>
                   <span className="w-0.5 h-2.5 bg-sky-400/60 inline-block" />
                 </div>
               )}
@@ -357,121 +387,222 @@ export function TopologyMap({
             </div>
           </div>
 
-          {/* TREE FORK CONNECTOR FROM L3 ROUTER TO L4 DISTRIBUTION BRANCHES */}
+          {/* TREE FORK CONNECTOR FROM L3 ROUTER TO DOWNSTREAM NODES */}
           <div className="w-full flex flex-col items-center">
             <div className="w-0.5 h-4 bg-sky-400/80" />
             <div className="w-1/2 border-t-2 border-x-2 border-sky-500/50 h-4 rounded-t-lg" />
           </div>
 
-          {/* LEVEL 4 & LEVEL 5: TWO PARALLEL SUB-TREE BRANCHES */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 w-full items-start">
-            {distributionNodes.map((branchNode) => {
-              const isMeshBranch = branchNode.layer === 'mesh';
-              const children = clientNodes.filter(
-                (c) => c.parentId === branchNode.id
-              );
-              const isCollapsed = Boolean(collapsedBranches[branchNode.id]);
+          {/* CASE A: Discovered L4 Infrastructure Nodes exist (Mesh APs / Switches) */}
+          {distributionNodes.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 w-full items-start">
+              {distributionNodes.map((branchNode) => {
+                const isMeshBranch = branchNode.layer === 'mesh';
+                const children = clientNodes.filter(
+                  (c) => c.parentId === branchNode.id
+                );
+                const isCollapsed = Boolean(collapsedBranches[branchNode.id]);
 
-              return (
-                <div
-                  key={branchNode.id}
-                  className={`rounded-xl border p-3 ${
-                    isMeshBranch
-                      ? 'bg-purple-950/10 border-purple-500/30'
-                      : 'bg-indigo-950/10 border-indigo-500/30'
-                  }`}
-                >
-                  {/* Branch Header Label */}
-                  <div className="flex items-center justify-between mb-2">
-                    <span
-                      className={`text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
-                        isMeshBranch ? 'text-purple-300' : 'text-indigo-300'
-                      }`}
-                    >
-                      {isMeshBranch ? (
-                        <Wifi className="w-3.5 h-3.5" />
-                      ) : (
-                        <Network className="w-3.5 h-3.5" />
-                      )}
-                      <span>
-                        {isMeshBranch
-                          ? 'Branch A • 5 GHz Wi-Fi Mesh'
-                          : 'Branch B • SonosNet (2412 MHz)'}
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => toggleBranch(branchNode.id)}
-                      className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-0.5 font-mono"
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight className="w-3 h-3" />
-                      ) : (
-                        <ChevronDown className="w-3 h-3" />
-                      )}
-                      <span>{children.length} Clients</span>
-                    </button>
-                  </div>
-
-                  {/* Level 4 Distribution Parent Node */}
-                  <NodeCard
-                    node={branchNode}
-                    isSelected={selectedNodeId === branchNode.id}
-                    onSelect={() => onSelectNode(branchNode.id)}
-                    badgeText={isMeshBranch ? 'L4 MESH AP' : 'L4 SONOS BOOST'}
-                    compact
-                  />
-
-                  {/* Indented Child Clients Tree (Level 5) */}
-                  {!isCollapsed && children.length > 0 && (
-                    <div className="mt-2 pl-3 relative">
-                      {/* Vertical Tree Spine */}
-                      <div
-                        className={`absolute left-3 top-0 bottom-4 w-0.5 ${
-                          isMeshBranch
-                            ? 'bg-purple-500/40'
-                            : 'bg-indigo-500/40'
+                return (
+                  <div
+                    key={branchNode.id}
+                    className={`rounded-xl border p-3 ${
+                      isMeshBranch
+                        ? 'bg-purple-950/10 border-purple-500/30'
+                        : 'bg-indigo-950/10 border-indigo-500/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-2">
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
+                          isMeshBranch ? 'text-purple-300' : 'text-indigo-300'
                         }`}
-                      />
-
-                      <div className="space-y-2 pt-1">
-                        {children.map((client, cIdx) => {
-                          const isLast = cIdx === children.length - 1;
-                          return (
-                            <div
-                              key={client.id}
-                              className="relative pl-4 flex items-center"
-                            >
-                              {/* Horizontal Tree Branch Connector (├─ or └─) */}
-                              <div
-                                className={`absolute left-0 top-1/2 w-3.5 h-0.5 ${
-                                  isMeshBranch
-                                    ? 'bg-purple-500/50'
-                                    : 'bg-indigo-500/50'
-                                }`}
-                              />
-                              {isLast && (
-                                <div className="absolute left-[-1px] top-1/2 bottom-0 w-1 bg-slate-900" />
-                              )}
-                              <NodeCard
-                                node={client}
-                                isSelected={selectedNodeId === client.id}
-                                onSelect={() => onSelectNode(client.id)}
-                                badgeText={
-                                  isMeshBranch ? 'Wi-Fi Client' : 'SonosNet'
-                                }
-                                compact
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
+                      >
+                        {isMeshBranch ? (
+                          <Wifi className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <Network className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          Discovered {isMeshBranch ? 'Mesh AP' : 'Switch / Bridge'} • {branchNode.name}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => toggleBranch(branchNode.id)}
+                        className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-0.5 font-mono shrink-0"
+                      >
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3 h-3" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3" />
+                        )}
+                        <span>{children.length} Clients</span>
+                      </button>
                     </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+
+                    <NodeCard
+                      node={branchNode}
+                      isSelected={selectedNodeId === branchNode.id}
+                      onSelect={() => onSelectNode(branchNode.id)}
+                      badgeText={isMeshBranch ? 'L4 MESH AP' : 'L4 SWITCH'}
+                      compact
+                    />
+
+                    {!isCollapsed && children.length > 0 && (
+                      <div className="mt-2 pl-3 relative">
+                        <div
+                          className={`absolute left-3 top-0 bottom-4 w-0.5 ${
+                            isMeshBranch
+                              ? 'bg-purple-500/40'
+                              : 'bg-indigo-500/40'
+                          }`}
+                        />
+                        <div className="space-y-2 pt-1">
+                          {children.map((client, cIdx) => {
+                            const isLast = cIdx === children.length - 1;
+                            return (
+                              <div
+                                key={client.id}
+                                className="relative pl-4 flex items-center"
+                              >
+                                <div
+                                  className={`absolute left-0 top-1/2 w-3.5 h-0.5 ${
+                                    isMeshBranch
+                                      ? 'bg-purple-500/50'
+                                      : 'bg-indigo-500/50'
+                                  }`}
+                                />
+                                {isLast && (
+                                  <div className="absolute left-[-1px] top-1/2 bottom-0 w-1 bg-slate-900" />
+                                )}
+                                <NodeCard
+                                  node={client}
+                                  isSelected={selectedNodeId === client.id}
+                                  onSelect={() => onSelectNode(client.id)}
+                                  badgeText="CLIENT"
+                                  compact
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            /* CASE B: Clients connected directly to Core Router (no fabricated L4 switch/mesh nodes) */
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 w-full items-start">
+              {[
+                {
+                  id: 'group-media-compute',
+                  title: `Direct Router Clients • Computers, Phones & TVs`,
+                  badge: 'MEDIA / COMPUTE',
+                  isPrimary: true,
+                  items:
+                    directMediaClients.length > 0
+                      ? directMediaClients
+                      : directRouterClients,
+                },
+                ...(directIotClients.length > 0
+                  ? [
+                      {
+                        id: 'group-iot-cameras',
+                        title: `Direct Router Clients • Cameras & Smart Home IoT`,
+                        badge: 'CAMERA / IOT',
+                        isPrimary: false,
+                        items: directIotClients,
+                      },
+                    ]
+                  : []),
+              ].map((group) => {
+                const isCollapsed = Boolean(collapsedBranches[group.id]);
+                return (
+                  <div
+                    key={group.id}
+                    className={`rounded-xl border p-3 ${
+                      group.isPrimary
+                        ? 'bg-purple-950/10 border-purple-500/30'
+                        : 'bg-indigo-950/10 border-indigo-500/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-2">
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
+                          group.isPrimary
+                            ? 'text-purple-300'
+                            : 'text-indigo-300'
+                        }`}
+                      >
+                        {group.isPrimary ? (
+                          <Wifi className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <Network className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">{group.title}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => toggleBranch(group.id)}
+                        className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-0.5 font-mono shrink-0"
+                      >
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3 h-3" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3" />
+                        )}
+                        <span>{group.items.length} Clients</span>
+                      </button>
+                    </div>
+
+                    {!isCollapsed && group.items.length > 0 && (
+                      <div className="pl-3 relative">
+                        <div
+                          className={`absolute left-3 top-0 bottom-4 w-0.5 ${
+                            group.isPrimary
+                              ? 'bg-purple-500/40'
+                              : 'bg-indigo-500/40'
+                          }`}
+                        />
+                        <div className="space-y-2 pt-1">
+                          {group.items.map((client, cIdx) => {
+                            const isLast = cIdx === group.items.length - 1;
+                            return (
+                              <div
+                                key={client.id}
+                                className="relative pl-4 flex items-center"
+                              >
+                                <div
+                                  className={`absolute left-0 top-1/2 w-3.5 h-0.5 ${
+                                    group.isPrimary
+                                      ? 'bg-purple-500/50'
+                                      : 'bg-indigo-500/50'
+                                  }`}
+                                />
+                                {isLast && (
+                                  <div className="absolute left-[-1px] top-1/2 bottom-0 w-1 bg-slate-900" />
+                                )}
+                                <NodeCard
+                                  node={client}
+                                  isSelected={selectedNodeId === client.id}
+                                  onSelect={() => onSelectNode(client.id)}
+                                  badgeText={group.badge}
+                                  compact
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       ) : (
         /* Flat Layer View fallback if user toggles "Flat Layers" */

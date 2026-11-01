@@ -13,7 +13,7 @@ describe('CollectorService & Snapshot Pipeline', () => {
     expect(snapshot.nodes.some((n) => n.layer === 'gateway')).toBe(true);
     expect(snapshot.nodes.some((n) => n.layer === 'router')).toBe(true);
     expect(snapshot.nodes.some((n) => n.layer === 'client')).toBe(true);
-    expect(snapshot.edges.length).toBeGreaterThanOrEqual(4);
+    expect(snapshot.edges.length).toBeGreaterThanOrEqual(3);
     expect(snapshot.gateway.score).toBeGreaterThan(0);
     expect(snapshot.destinations.length).toBeGreaterThanOrEqual(3);
     expect(snapshot.trafficHistory.length).toBeGreaterThanOrEqual(1);

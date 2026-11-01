@@ -16,23 +16,58 @@ process.on('unhandledRejection', (reason) => {
   console.error('[lan-proxy] Unhandled rejection (recovered):', reason);
 });
 
-function getPrimaryLanIpv4() {
+function isVirtualBridgeIp(ip) {
+  if (
+    ip.startsWith('127.') ||
+    ip.startsWith('169.254.') ||
+    ip.startsWith('10.88.')
+  ) {
+    return true;
+  }
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1]);
+    if (second >= 17 && second <= 31) return true;
+  }
+  return false;
+}
+
+function getPrimaryLanInterface() {
   const interfaces = os.networkInterfaces();
+  const candidates = [];
+
   for (const name of Object.keys(interfaces)) {
+    if (/wsl|vethernet|docker|podman|loopback|bluetooth/i.test(name)) continue;
     for (const iface of interfaces[name] || []) {
       if (
         iface.family === 'IPv4' &&
         !iface.internal &&
-        iface.address.startsWith('192.168.')
+        !isVirtualBridgeIp(iface.address)
       ) {
-        return iface.address;
+        candidates.push({
+          name,
+          address: iface.address,
+          mac: iface.mac || '',
+        });
       }
     }
   }
-  return '192.168.68.73';
+
+  const preferred =
+    candidates.find((c) => c.address.startsWith('192.168.')) ||
+    candidates.find((c) => c.address.startsWith('10.')) ||
+    candidates[0];
+
+  return (
+    preferred || {
+      name: 'Wi-Fi',
+      address: '127.0.0.1',
+      mac: '',
+    }
+  );
 }
 
-const primaryLanIp = getPrimaryLanIpv4();
+let primaryLan = getPrimaryLanInterface();
+let primaryLanIp = primaryLan.address;
 
 function startTcpForwarder(listenPort, bindAddr, retries = 12) {
   const server = net.createServer((clientSocket) => {
@@ -67,26 +102,67 @@ function startTcpForwarder(listenPort, bindAddr, retries = 12) {
   });
 }
 
-// 1. Forward port 80 and port 3000 on 192.168.68.73 and 0.0.0.0 -> 127.0.0.1:3000
+// 1. Forward port 80 and port 3000 on all interfaces -> 127.0.0.1:3000
 startTcpForwarder(upstreamPort, primaryLanIp);
 startTcpForwarder(80, primaryLanIp);
 startTcpForwarder(80, '0.0.0.0');
 startTcpForwarder(80, '::');
 
-// 2. Live Windows Host Telemetry Collector (port 3001)
+// 2. Active Subnet Neighbor Sweep (keeps Windows Layer-2 ARP cache populated with all live LAN devices)
+let lastSubnetSweepTs = 0;
+
+function sweepSubnetNeighbors(subnetPrefix) {
+  return new Promise((resolve) => {
+    try {
+      const sock = dgram.createSocket('udp4');
+      sock.on('error', () => {});
+      sock.bind(0, () => {
+        const payload = Buffer.from('netfix');
+        for (let i = 1; i <= 254; i++) {
+          sock.send(payload, 0, payload.length, 9, `${subnetPrefix}.${i}`);
+        }
+        setTimeout(() => {
+          try {
+            sock.close();
+          } catch {
+            // Ignore
+          }
+          resolve();
+        }, 750);
+      });
+    } catch {
+      resolve();
+    }
+  });
+}
+
+// 3. Live Windows Host Telemetry Collector (port 3001)
 let prevNetstat = { ts: 0, rxBytes: 0, txBytes: 0 };
 let liveTelemetry = {
   timestamp: Date.now(),
-  hostIp: primaryLanIp,
+  hostIp: primaryLan.address,
+  hostMac: primaryLan.mac,
   rxMbps: 1.4,
   txMbps: 0.8,
-  sessionRxMb: 7110,
-  sessionTxMb: 1240,
+  sessionRxMb: 512,
+  sessionTxMb: 128,
   connections: [],
   arpRaw: '',
 };
 
-async function sampleHostTelemetry() {
+async function sampleHostTelemetry(forceSweep = false) {
+  primaryLan = getPrimaryLanInterface();
+  primaryLanIp = primaryLan.address;
+  liveTelemetry.hostIp = primaryLan.address;
+  liveTelemetry.hostMac = primaryLan.mac;
+
+  const subnetPrefix = primaryLanIp.split('.').slice(0, 3).join('.');
+  const now = Date.now();
+  if (forceSweep || now - lastSubnetSweepTs > 20_000) {
+    lastSubnetSweepTs = now;
+    await sweepSubnetNeighbors(subnetPrefix);
+  }
+
   try {
     const { stdout: netstatOut } = await execAsync('netstat -e', {
       timeout: 1500,
@@ -98,9 +174,9 @@ async function sampleHostTelemetry() {
       const parts = bytesLine.trim().split(/\s+/);
       const rxBytes = Number(parts[1] || 0);
       const txBytes = Number(parts[2] || 0);
-      const now = Date.now();
+      const tsNow = Date.now();
       if (prevNetstat.ts > 0 && rxBytes >= prevNetstat.rxBytes) {
-        const dtSec = Math.max(0.5, (now - prevNetstat.ts) / 1000);
+        const dtSec = Math.max(0.5, (tsNow - prevNetstat.ts) / 1000);
         liveTelemetry.rxMbps = Math.max(
           0.1,
           Math.round(((rxBytes - prevNetstat.rxBytes) * 8) / dtSec / 100_000) /
@@ -112,7 +188,7 @@ async function sampleHostTelemetry() {
             10
         );
       }
-      prevNetstat = { ts: now, rxBytes, txBytes };
+      prevNetstat = { ts: tsNow, rxBytes, txBytes };
       liveTelemetry.sessionRxMb = Math.round(rxBytes / (1024 * 1024));
       liveTelemetry.sessionTxMb = Math.round(txBytes / (1024 * 1024));
     }
@@ -121,7 +197,7 @@ async function sampleHostTelemetry() {
   }
 
   try {
-    const psCmd = `powershell -NoProfile -Command "Get-NetTCPConnection -State Established | Where-Object { $_.RemoteAddress -notlike '127.*' -and $_.RemoteAddress -notlike '::1*' -and $_.RemoteAddress -notlike '10.88.*' -and $_.RemoteAddress -notlike '172.*' } | ForEach-Object { $p = (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName; [PSCustomObject]@{ proc = if ($p) { $p } else { 'system' }; pid = $_.OwningProcess; localPort = $_.LocalPort; remoteIp = $_.RemoteAddress; remotePort = $_.RemotePort } } | ConvertTo-Json -Compress"`;
+    const psCmd = `powershell -NoProfile -Command "Get-NetTCPConnection -State Established | Where-Object { $_.RemoteAddress -notlike '127.*' -and $_.RemoteAddress -notlike '::1*' -and $_.RemoteAddress -notlike '10.88.*' -and $_.RemoteAddress -notlike '172.2*' } | ForEach-Object { $p = (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName; [PSCustomObject]@{ proc = if ($p) { $p } else { 'system' }; pid = $_.OwningProcess; localPort = $_.LocalPort; remoteIp = $_.RemoteAddress; remotePort = $_.RemotePort } } | ConvertTo-Json -Compress"`;
     const { stdout: connJson } = await execAsync(psCmd, { timeout: 3000 });
     if (connJson && connJson.trim()) {
       const parsed = JSON.parse(connJson.trim());
@@ -141,10 +217,18 @@ async function sampleHostTelemetry() {
   liveTelemetry.timestamp = Date.now();
 }
 
-sampleHostTelemetry();
-setInterval(sampleHostTelemetry, 4000);
+sampleHostTelemetry(true);
+setInterval(() => sampleHostTelemetry(false), 4000);
 
-const telemetryServer = http.createServer((req, res) => {
+const telemetryServer = http.createServer(async (req, res) => {
+  try {
+    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${telemetryPort}`);
+    if (reqUrl.searchParams.get('scan') === '1') {
+      await sampleHostTelemetry(true);
+    }
+  } catch {
+    // Ignore URL parse error
+  }
   res.writeHead(200, {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store',
@@ -154,11 +238,11 @@ const telemetryServer = http.createServer((req, res) => {
 telemetryServer.on('error', () => {});
 telemetryServer.listen(telemetryPort, '0.0.0.0', () => {
   console.log(
-    `Live host telemetry server listening on 0.0.0.0:${telemetryPort}`
+    `Live host telemetry & LAN neighbor scanner listening on 0.0.0.0:${telemetryPort}`
   );
 });
 
-// 3. RFC 6762 mDNS + RFC 4795 LLMNR Responder bound directly to Wi-Fi LAN IP (192.168.68.73)
+// 4. RFC 6762 mDNS + RFC 4795 LLMNR Responder
 const MDNS_PORT = 5353;
 const MDNS_GROUP = '224.0.0.251';
 const LLMNR_PORT = 5355;
@@ -216,35 +300,32 @@ function decodeDnsName(buf, offset) {
   };
 }
 
-// Build mDNS response with both A record (IPv4) and NSEC record (proving no IPv6 AAAA record so iOS/Android don't stall)
 function buildMdnsResponse(txId, hostname, ipv4) {
   const fqdn = hostname.endsWith('.local') ? hostname : `${hostname}.local`;
   const nameBuf = encodeDnsName(fqdn);
   const ipOctets = Buffer.from(ipv4.split('.').map((n) => Number(n)));
 
-  // Answer 1: TYPE A (IPv4)
   const rrA = Buffer.alloc(10);
-  rrA.writeUInt16BE(1, 0); // TYPE A
-  rrA.writeUInt16BE(0x8001, 2); // CLASS IN + cache-flush
-  rrA.writeUInt32BE(120, 4); // TTL 120s
-  rrA.writeUInt16BE(4, 8); // RDLENGTH 4
+  rrA.writeUInt16BE(1, 0);
+  rrA.writeUInt16BE(0x8001, 2);
+  rrA.writeUInt32BE(120, 4);
+  rrA.writeUInt16BE(4, 8);
 
-  // Answer 2 (Additional/NSEC): TYPE NSEC (47) indicating only TYPE A exists
-  const nsecBitmap = Buffer.from([0x00, 0x04, 0x40, 0x00, 0x00, 0x00]); // Window 0, length 4, bit 1 (A) set
+  const nsecBitmap = Buffer.from([0x00, 0x04, 0x40, 0x00, 0x00, 0x00]);
   const nsecRdata = Buffer.concat([nameBuf, nsecBitmap]);
   const rrNsec = Buffer.alloc(10);
-  rrNsec.writeUInt16BE(47, 0); // TYPE NSEC
-  rrNsec.writeUInt16BE(0x8001, 2); // CLASS IN + cache-flush
+  rrNsec.writeUInt16BE(47, 0);
+  rrNsec.writeUInt16BE(0x8001, 2);
   rrNsec.writeUInt32BE(120, 4);
   rrNsec.writeUInt16BE(nsecRdata.length, 8);
 
   const header = Buffer.alloc(12);
   header.writeUInt16BE(txId, 0);
-  header.writeUInt16BE(0x8400, 2); // Authoritative response
-  header.writeUInt16BE(0, 4); // QDCOUNT = 0
-  header.writeUInt16BE(1, 6); // ANCOUNT = 1 (A record)
-  header.writeUInt16BE(0, 8); // NSCOUNT = 0
-  header.writeUInt16BE(1, 10); // ARCOUNT = 1 (NSEC record)
+  header.writeUInt16BE(0x8400, 2);
+  header.writeUInt16BE(0, 4);
+  header.writeUInt16BE(1, 6);
+  header.writeUInt16BE(0, 8);
+  header.writeUInt16BE(1, 10);
 
   return Buffer.concat([
     header,
@@ -257,7 +338,6 @@ function buildMdnsResponse(txId, hostname, ipv4) {
   ]);
 }
 
-// Build LLMNR response (RFC 4795 echoes the question section + A record when qtype=1)
 function buildLlmnrResponse(txId, hostname, qtype, ipv4) {
   const nameBuf = encodeDnsName(hostname);
   const questionMeta = Buffer.alloc(4);
@@ -266,11 +346,11 @@ function buildLlmnrResponse(txId, hostname, qtype, ipv4) {
 
   const header = Buffer.alloc(12);
   header.writeUInt16BE(txId, 0);
-  header.writeUInt16BE(0x8000, 2); // Response
-  header.writeUInt16BE(1, 4); // QDCOUNT = 1
+  header.writeUInt16BE(0x8000, 2);
+  header.writeUInt16BE(1, 4);
 
   if (qtype === 1) {
-    header.writeUInt16BE(1, 6); // ANCOUNT = 1
+    header.writeUInt16BE(1, 6);
     const rrA = Buffer.alloc(10);
     rrA.writeUInt16BE(1, 0);
     rrA.writeUInt16BE(1, 2);
@@ -286,7 +366,6 @@ function buildLlmnrResponse(txId, hostname, qtype, ipv4) {
       ipOctets,
     ]);
   } else {
-    // Empty answer for AAAA so client immediately uses A record
     header.writeUInt16BE(0, 6);
     return Buffer.concat([header, nameBuf, questionMeta]);
   }
@@ -297,7 +376,7 @@ function handleMdnsMessage(socket, msg, rinfo) {
     if (msg.length < 12) return;
     const txId = msg.readUInt16BE(0);
     const flags = msg.readUInt16BE(2);
-    if ((flags & 0x8000) !== 0) return; // Ignore responses
+    if ((flags & 0x8000) !== 0) return;
 
     const qdCount = msg.readUInt16BE(4);
     let offset = 12;
@@ -314,7 +393,6 @@ function handleMdnsMessage(socket, msg, rinfo) {
         (qtype === 1 || qtype === 28 || qtype === 255)
       ) {
         const pkt = buildMdnsResponse(txId, name, primaryLanIp);
-        // Send both directly to requester (unicast) and to mDNS multicast group on Wi-Fi
         socket.send(pkt, 0, pkt.length, rinfo.port, rinfo.address);
         socket.send(pkt, 0, pkt.length, MDNS_PORT, MDNS_GROUP);
       }
@@ -324,7 +402,6 @@ function handleMdnsMessage(socket, msg, rinfo) {
   }
 }
 
-// Bind dedicated mDNS socket on 192.168.68.73:5353 so Windows routes multicast on Wi-Fi (not WSL)
 function startMdnsSocket(bindAddress) {
   const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   sock.on('error', () => {});
@@ -357,7 +434,6 @@ function startMdnsSocket(bindAddress) {
 startMdnsSocket(primaryLanIp);
 startMdnsSocket('0.0.0.0');
 
-// Bind LLMNR socket on 5355 for Android / Windows single-label and local resolution
 function startLlmnrSocket(bindAddress) {
   const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   sock.on('error', () => {});

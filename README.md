@@ -6,7 +6,7 @@
 
 **Netfix** is a self-hosted, real-time residential & prosumer network topology, stream telemetry, and automated bottleneck remediation platform engineered for **[powerhousepnw.com](https://powerhousepnw.com)**.
 
-Designed to run continuously inside a local **Podman** container on your home server (`Hub`) with zero cloud dependencies, Netfix discovers your upstream ISP trunk, main WAN gateway, mesh satellites, SonosNet wireless matrix, and connected client devices—giving both desktop and mobile phone users on your Wi-Fi an instant, plain-English X-ray of where bandwidth is going and why lag happens.
+Designed to run continuously inside a local **Podman** container on your host machine (`Hub`) with zero cloud dependencies, Netfix dynamically discovers whatever network it is connected to—mapping your upstream ISP trunk, main WAN gateway, core router, any switches/mesh access points, and all active LAN client devices to give desktop and mobile users on your Wi-Fi an instant, plain-English X-ray of where bandwidth is going and why lag happens.
 
 ![Netfix Live Dashboard](docs/images/netfix-dashboard.png)
 
@@ -14,28 +14,26 @@ Designed to run continuously inside a local **Podman** container on your home se
 
 ## ✨ Key Capabilities
 
-### 1. Branching Parent → Child Network Hierarchy Tree
-Unlike flat device scanners that dump every IP into a single list, Netfix maps the actual physical and wireless parent-child hierarchy of your network:
+### 1. Dynamic Discovery-Driven Parent → Child Network Hierarchy Tree
+Unlike flat device scanners or static topology templates, Netfix builds the network hierarchy entirely from live discovery on any subnet:
 - **Level 1 • Upstream ISP Trunk**: Auto-discovered via Traceroute Hop #2 and UPnP IGD External WAN IP queries.
-- **Levels 2 & 3 • Main WAN Gateway & Core Mesh Router**: Tracks your primary router (e.g., TP-Link Deco X60 at `192.168.68.1`) across both its WAN NAT boundary and internal SoC routing fabric.
-- **Level 4 • Distribution Branches**: Automatically separates traffic into parallel distribution branches:
-  - **Branch A • 5 GHz Wi-Fi Mesh** (Deco Mesh Satellite APs)
-  - **Branch B • SonosNet 2412 MHz & Wired LAN** (Sonos Boost / Managed Switch segment discovered via UPnP `ZoneGroupTopology`)
-- **Level 5 • Connected Clients with Live Sparklines**: Every device hangs directly underneath the distribution branch it communicates through, complete with a live dual-series SVG stream activity line graph (`↓ Mbps` download in sky-blue, `↑ Mbps` upload in emerald).
+- **Levels 2 & 3 • Main WAN Gateway & Core Router**: Discovered via the OS default routing table, Traceroute LAN hops (including automatic Double-NAT multi-router detection), and SSDP/UPnP IGD XML descriptors.
+- **Level 4 • Discovered Infrastructure (Switches / Mesh APs)**: Automatically surfaces standalone wireless mesh access points, bridges, or switches when discovered on the LAN via UPnP device descriptors, mesh control ports, and IEEE MAC OUI fingerprinting.
+- **Level 5 • Connected Clients with Live Sparklines**: Every active device discovered by the built-in LAN scanner (ARP neighbor sweep, SSDP `M-SEARCH`, TCP service fingerprinting, reverse DNS, and OUI lookup) hangs underneath its parent router or switch, complete with a live dual-series SVG stream activity line graph (`↓ Mbps` download in sky-blue, `↑ Mbps` upload in emerald).
 
 ### 2. Gateway Bottleneck & Bufferbloat Engine
-Your home gateway is the single choke point for all internet traffic. Netfix computes a live **0–100% Gateway Stress Score** every 3 seconds by combining:
+Your gateway is the single choke point for all internet traffic. Netfix computes a live **0–100% Gateway Stress Score** every 3 seconds by combining:
 - **WAN Bandwidth Saturation (45% weight)**: Live download/upload throughput vs. plan capacity via UPnP `WANCommonInterfaceConfig` byte counters.
 - **Bufferbloat Queue Lag (40% weight)**: Real-time ICMP ping delta under load compared against your idle baseline latency.
-- **NAT Connection Table & Packet Loss (15% weight)**: Tracks active socket pressure and dropped packets, surfacing 1-click automated fixes (CAKE SQM / QoS traffic prioritization, Double-NAT bridge detection, and Wi-Fi channel optimization).
+- **NAT Connection Table & Packet Loss (15% weight)**: Tracks active socket pressure and dropped packets, surfacing 1-click automated fixes (CAKE SQM / QoS traffic prioritization and Double-NAT bridge detection).
 
 ### 3. Deep Stream Inspection (`Top Streams` • `All` • `Node↔Node` • `Via Gateway`)
-- **Top Streams**: Groups active connections by application process and destination service/ASN, showing exact session megabytes transferred and share of total bandwidth.
-- **Node ↔ Node (Local LAN)**: Surfaces east-west traffic inside your house—such as 3D printer slicing transfers (`CrealityPrint.exe`), SonosNet audio group streams, and 5 GHz mesh backhaul links.
-- **Via Gateway (Outbound WAN)**: Lists every active outbound socket routing through `192.168.68.1` with process name, PID, source/target IP:port, and 1-click client inspection.
+- **Top Streams**: Groups active connections by application process and reverse-DNS destination service, showing session megabytes transferred and share of total bandwidth.
+- **Node ↔ Node (Local LAN)**: Surfaces east-west traffic across your local subnet—such as RTSP camera streams (`:554`), Smart TV ECP/AirPlay media sessions (`:8060` / `:7000`), UPnP audio streams (`:1400`), and LAN peer connections.
+- **Via Gateway (Outbound WAN)**: Lists every active outbound socket routing through your discovered gateway with process name, PID, source/target IP:port, and 1-click client inspection.
 
 ### 4. Built for Desktop & Mobile Companion (`http://netfix.local`)
-- **Desktop View (`>= 1024px`)**: Two-column layout pairing the interactive **Network Hierarchy Tree** on the left with a 3-card **Live Inspector Sidebar** on the right.
+- **Desktop View (`>= 1024px`)**: Two-column layout pairing the interactive **Discovered Network Hierarchy Tree** on the left with a 3-card **Live Inspector Sidebar** on the right.
 - **Mobile Companion (`< 1024px`)**: Touch-optimized 4-tab bottom navigation bar (**Map**, **Traffic**, **Fixes**, **Devices**) with a sticky Gateway Bottleneck header bar.
 - **Zero-Config LAN Naming**: Includes a lightweight host-side mDNS (`UDP 5353`) + LLMNR (`UDP 5355`) responder and TCP proxy (`scripts/lan-proxy.mjs`) so phones, tablets, and laptops on your Wi-Fi can open **`http://netfix.local`** or **`http://hub.local`** directly.
 
@@ -46,7 +44,7 @@ Your home gateway is the single choke point for all internet traffic. Netfix com
 Netfix is built with a strict **zero-secrets-in-repo** architecture:
 - All optional hardware login credentials (`SNMP v2c/v3`, `SSH`, `HTTP API`, `UPnP`) are encrypted at rest using **AES-256-GCM** (`src/lib/crypto/vault.ts`) before being written to the local SQLite database (`/data/netfix.db` inside the persistent `netfix_data` Podman volume).
 - The 256-bit master encryption key is generated outside the repository at **`%LOCALAPPDATA%\Netfix\master.key`** and injected into the container at runtime via `--env-file %LOCALAPPDATA%\Netfix\netfix.env`.
-- API endpoints (`/api/snapshot`, `/api/credentials`) **never** return plaintext secrets—only masked summaries (` CredentialSummary`).
+- API endpoints (`/api/snapshot`, `/api/credentials`) **never** return plaintext secrets—only masked summaries (`CredentialSummary`).
 
 ---
 

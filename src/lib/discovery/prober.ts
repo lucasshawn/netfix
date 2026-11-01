@@ -1,4 +1,5 @@
 import { exec } from 'child_process';
+import dns from 'dns';
 import os from 'os';
 import { promisify } from 'util';
 import type {
@@ -8,32 +9,15 @@ import type {
   TrafficDestination,
 } from '@/lib/types';
 import type { NetfixStore } from '@/lib/db/store';
+import {
+  invalidateLanScanCache,
+  resolveMacVendor,
+  scanLanNetwork,
+  type DiscoveredLanDevice,
+} from '@/lib/discovery/scanner';
 
 const execAsync = promisify(exec);
-
-const OUI_VENDORS: Record<string, string> = {
-  'd8:07:b6': 'TP-Link Deco X60 (Main Unit)',
-  'e4:fa:c4': 'TP-Link Deco Mesh Satellite',
-  'd8:74:ef': 'Creality 3D Printer (Shiyuan Wi-Fi)',
-  '5c:aa:fd': 'Sonos Wireless Speaker',
-  '78:28:ca': 'Sonos Boost / Wireless Audio',
-  '48:a6:b8': 'Sonos Wireless Speaker',
-  'c4:38:75': 'Sonos Wireless Speaker',
-  '94:9f:3e': 'Sonos Wireless Speaker',
-  '34:7e:5c': 'Sonos Wireless Speaker',
-  'f0:f6:c1': 'Sonos Sub / Wireless Audio',
-  'c8:a6:ef': 'Smart Home / Web Device',
-  '3c:e9:f7': 'Intel / Laptop Client',
-  '00:1f:e1': 'Brother Wireless Printer (BRW)',
-  '70:a8:d3': 'Intel Wi-Fi 6E AX210 (Hub)',
-  'bc:24:11': 'Proxmox / Ubiquiti',
-  'dc:a6:32': 'Raspberry Pi Foundation',
-  '00:11:32': 'Synology Inc.',
-  'f0:9f:c2': 'Ubiquiti Networks',
-  '50:c7:bf': 'TP-Link Systems',
-  '3c:22:fb': 'Apple, Inc.',
-  '04:d4:c4': 'ASUSTek Computer',
-};
+const dnsPromises = dns.promises;
 
 export function parseArpOutput(
   rawOutput: string
@@ -52,12 +36,14 @@ export function parseArpOutput(
       const mac = macMatch[1].replace(/-/g, ':').toLowerCase();
       if (
         mac !== 'ff:ff:ff:ff:ff:ff' &&
+        mac !== '00:00:00:00:00:00' &&
         !mac.startsWith('01:00:5e') &&
         !ip.endsWith('.255') &&
+        !ip.endsWith('.0') &&
+        !ip.startsWith('127.') &&
+        !ip.startsWith('169.254.') &&
         !ip.startsWith('224.') &&
         !ip.startsWith('239.') &&
-        !ip.startsWith('172.24.') &&
-        !ip.startsWith('172.27.') &&
         !ip.startsWith('10.88.') &&
         !seenIps.has(ip)
       ) {
@@ -70,18 +56,28 @@ export function parseArpOutput(
   return results;
 }
 
-function isVirtualBridgeIp(ip: string): boolean {
-  if (ip.startsWith('127.') || ip.startsWith('10.88.')) return true;
+export function isVirtualBridgeIp(ip: string): boolean {
+  if (
+    ip.startsWith('127.') ||
+    ip.startsWith('169.254.') ||
+    ip.startsWith('10.88.')
+  ) {
+    return true;
+  }
   if (ip.startsWith('172.')) {
     const second = Number(ip.split('.')[1]);
-    if (second >= 16 && second <= 31) return true;
+    if (second >= 17 && second <= 31) return true;
   }
   return false;
 }
 
-function isPrivateLanIp(ip: string): boolean {
+export function isPrivateLanIp(ip: string): boolean {
   if (isVirtualBridgeIp(ip)) return false;
   if (ip.startsWith('192.168.') || ip.startsWith('10.')) return true;
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1]);
+    return second === 16;
+  }
   if (ip.startsWith('100.')) {
     const second = Number(ip.split('.')[1]);
     return second >= 64 && second <= 127;
@@ -112,7 +108,9 @@ export function parseTracerouteOutput(rawOutput: string): {
     }
 
     const rttMatch = line.match(/(\d+(?:\.\d+)?)\s*ms/i);
-    const rttMs = rttMatch ? Math.round(parseFloat(rttMatch[1]) * 10) / 10 : 4.0;
+    const rttMs = rttMatch
+      ? Math.round(parseFloat(rttMatch[1]) * 10) / 10
+      : 3.5;
 
     if (isPrivateLanIp(ip)) {
       if (!lanHops.some((h) => h.ip === ip)) {
@@ -134,62 +132,125 @@ export function parseTracerouteOutput(rawOutput: string): {
   };
 }
 
+async function discoverOsDefaultGateway(): Promise<string | null> {
+  if (process.env.VITEST) return null;
+  try {
+    if (os.platform() === 'win32') {
+      const { stdout } = await execAsync('route print 0.0.0.0', {
+        timeout: 1500,
+      });
+      for (const line of stdout.split(/\r?\n/)) {
+        const m = line.match(
+          /^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+((?:\d{1,3}\.){3}\d{1,3})\b/
+        );
+        if (m && isPrivateLanIp(m[1])) {
+          return m[1];
+        }
+      }
+    } else {
+      const { stdout } = await execAsync('ip route show default', {
+        timeout: 1500,
+      });
+      const m = stdout.match(/default via ((?:\d{1,3}\.){3}\d{1,3})\b/);
+      if (m && isPrivateLanIp(m[1])) {
+        return m[1];
+      }
+    }
+  } catch {
+    // Fall back to traceroute
+  }
+  return null;
+}
+
 let cachedRouteHops: {
   timestamp: number;
+  subnetPrefix: string;
   gatewayIp: string;
   gatewayRttMs: number;
   ispIp: string;
   ispRttMs: number;
+  lanHops: { ip: string; rttMs: number }[];
   doubleNat: boolean;
 } | null = null;
 
-async function discoverRoutingHops(fallbackSubnetPrefix: string): Promise<{
+async function discoverRoutingHops(
+  fallbackSubnetPrefix: string,
+  forceRefresh = false
+): Promise<{
   gatewayIp: string;
   gatewayRttMs: number;
   ispIp: string;
   ispRttMs: number;
+  lanHops: { ip: string; rttMs: number }[];
   doubleNat: boolean;
 }> {
   if (process.env.VITEST) {
+    const gwIp = process.env.NETFIX_GATEWAY_IP || `${fallbackSubnetPrefix}.1`;
     return {
-      gatewayIp: process.env.NETFIX_GATEWAY_IP || `${fallbackSubnetPrefix}.1`,
+      gatewayIp: gwIp,
       gatewayRttMs: 4.2,
-      ispIp: process.env.NETFIX_ISP_IP || '50.35.64.1',
+      ispIp: process.env.NETFIX_ISP_IP || '203.0.113.1',
       ispRttMs: 9,
+      lanHops: [{ ip: gwIp, rttMs: 4.2 }],
       doubleNat: false,
     };
   }
 
-  if (cachedRouteHops && Date.now() - cachedRouteHops.timestamp < 30_000) {
+  if (
+    !forceRefresh &&
+    cachedRouteHops &&
+    cachedRouteHops.subnetPrefix === fallbackSubnetPrefix &&
+    Date.now() - cachedRouteHops.timestamp < 30_000
+  ) {
     return cachedRouteHops;
   }
+
+  const osGatewayPromise = discoverOsDefaultGateway();
 
   try {
     const cmd =
       os.platform() === 'win32'
         ? 'tracert -d -h 5 -w 400 1.1.1.1'
         : 'traceroute -n -m 5 -w 1 1.1.1.1';
-    const { stdout } = await execAsync(cmd, { timeout: 3500 });
+    const [{ stdout }, osGateway] = await Promise.all([
+      execAsync(cmd, { timeout: 3500 }),
+      osGatewayPromise,
+    ]);
     const parsed = parseTracerouteOutput(stdout);
+    const gatewayIp =
+      parsed.gatewayIp ||
+      osGateway ||
+      process.env.NETFIX_GATEWAY_IP ||
+      `${fallbackSubnetPrefix}.1`;
+    const lanHops =
+      parsed.lanHops.length > 0
+        ? parsed.lanHops
+        : [{ ip: gatewayIp, rttMs: parsed.gatewayRttMs || 3.2 }];
+
     const result = {
       timestamp: Date.now(),
-      gatewayIp:
-        parsed.gatewayIp ||
-        process.env.NETFIX_GATEWAY_IP ||
-        `${fallbackSubnetPrefix}.1`,
-      gatewayRttMs: parsed.gatewayRttMs || 4.2,
-      ispIp: parsed.ispIp || process.env.NETFIX_ISP_IP || '50.35.64.1',
-      ispRttMs: parsed.ispRttMs || 11.5,
+      subnetPrefix: fallbackSubnetPrefix,
+      gatewayIp,
+      gatewayRttMs: parsed.gatewayRttMs || 3.2,
+      ispIp: parsed.ispIp || process.env.NETFIX_ISP_IP || gatewayIp,
+      ispRttMs: parsed.ispRttMs || 11.0,
+      lanHops,
       doubleNat: parsed.doubleNat,
     };
     cachedRouteHops = result;
     return result;
   } catch {
+    const osGateway = await osGatewayPromise;
+    const gatewayIp =
+      osGateway ||
+      process.env.NETFIX_GATEWAY_IP ||
+      `${fallbackSubnetPrefix}.1`;
     return {
-      gatewayIp: process.env.NETFIX_GATEWAY_IP || `${fallbackSubnetPrefix}.1`,
-      gatewayRttMs: 4.2,
-      ispIp: process.env.NETFIX_ISP_IP || '50.35.64.1',
-      ispRttMs: 11.5,
+      gatewayIp,
+      gatewayRttMs: 3.2,
+      ispIp: process.env.NETFIX_ISP_IP || gatewayIp,
+      ispRttMs: 11.0,
+      lanHops: [{ ip: gatewayIp, rttMs: 3.2 }],
       doubleNat: false,
     };
   }
@@ -214,11 +275,6 @@ async function measureLivePingMs(
   }
 }
 
-function lookupVendor(mac: string): string {
-  const prefix = mac.slice(0, 8).toLowerCase();
-  return OUI_VENDORS[prefix] || 'Residential LAN Device';
-}
-
 export function getLocalHostIp(): string {
   if (process.env.NETFIX_HOST_IP) {
     return process.env.NETFIX_HOST_IP;
@@ -227,6 +283,7 @@ export function getLocalHostIp(): string {
   const interfaces = os.networkInterfaces();
   const candidates: string[] = [];
   for (const name of Object.keys(interfaces)) {
+    if (/wsl|vethernet|docker|podman|loopback/i.test(name)) continue;
     for (const iface of interfaces[name] || []) {
       if (iface.family === 'IPv4' && !iface.internal) {
         candidates.push(iface.address);
@@ -234,11 +291,36 @@ export function getLocalHostIp(): string {
     }
   }
 
-  const lan192 = candidates.find((ip) => ip.startsWith('192.168.'));
-  if (lan192) return lan192;
+  const privateLan = candidates.find((ip) => isPrivateLanIp(ip));
+  if (privateLan) return privateLan;
 
   const nonBridge = candidates.find((ip) => !isVirtualBridgeIp(ip));
-  return nonBridge || '192.168.68.73';
+  return nonBridge || '127.0.0.1';
+}
+
+function getLocalHostMac(
+  hostIp: string,
+  fallbackMac?: string,
+  arpEntries?: { ip: string; mac: string }[]
+): string | undefined {
+  if (fallbackMac && fallbackMac !== '00:00:00:00:00:00') {
+    return fallbackMac.toLowerCase();
+  }
+  const interfaces = os.networkInterfaces();
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name] || []) {
+      if (
+        iface.family === 'IPv4' &&
+        iface.address === hostIp &&
+        iface.mac &&
+        iface.mac !== '00:00:00:00:00:00'
+      ) {
+        return iface.mac.toLowerCase();
+      }
+    }
+  }
+  const fromArp = arpEntries?.find((e) => e.ip === hostIp)?.mac;
+  return fromArp || undefined;
 }
 
 let prevGatewayCounters: {
@@ -249,9 +331,40 @@ let prevGatewayCounters: {
   txMbps: number;
 } = { ts: 0, rxBytes: 0, txBytes: 0, rxMbps: 1.8, txMbps: 0.9 };
 
-async function queryUpnpGatewayInfo(gatewayIp: string): Promise<{
+function extractUpnpControlUrl(
+  xml: string,
+  servicePattern: RegExp,
+  baseDescUrl: string
+): { serviceType: string; controlUrl: string } | null {
+  const serviceBlocks = xml.match(/<service>[\s\S]*?<\/service>/gi) || [];
+  for (const block of serviceBlocks) {
+    const st = block
+      .match(/<serviceType>([^<]+)<\/serviceType>/i)?.[1]
+      ?.trim();
+    const ctrl = block
+      .match(/<controlURL>([^<]+)<\/controlURL>/i)?.[1]
+      ?.trim();
+    if (st && ctrl && servicePattern.test(st)) {
+      try {
+        return {
+          serviceType: st,
+          controlUrl: new URL(ctrl, baseDescUrl).toString(),
+        };
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+async function queryUpnpGatewayInfo(
+  gatewayIp: string,
+  ssdpLocation?: string
+): Promise<{
   manufacturer?: string;
   modelName?: string;
+  friendlyName?: string;
   externalIp?: string;
   wanAccessType?: string;
   connectionStatus?: string;
@@ -259,34 +372,87 @@ async function queryUpnpGatewayInfo(gatewayIp: string): Promise<{
   wanRxMbps?: number;
   wanTxMbps?: number;
   totalWanRxMb?: number;
-  isMainDecoUnit?: boolean;
+  descriptorUrl?: string;
 }> {
   if (process.env.VITEST) {
     return {
-      manufacturer: 'TP-LINK',
-      modelName: 'X60',
-      externalIp: '50.35.70.90',
-      wanAccessType: 'Cable',
+      manufacturer: 'Generic IGD',
+      modelName: 'WAN Gateway',
+      friendlyName: 'WAN Gateway',
+      externalIp: '198.51.100.84',
+      wanAccessType: 'Broadband',
       connectionStatus: 'Connected',
-      uptimeDays: 13.7,
+      uptimeDays: 10.5,
       wanRxMbps: 185,
       wanTxMbps: 18,
       totalWanRxMb: 2013,
-      isMainDecoUnit: true,
     };
   }
+
+  // Try SSDP-advertised LOCATION URL first, then common UPnP IGD descriptor paths
+  const candidateUrls = Array.from(
+    new Set(
+      [
+        ssdpLocation,
+        `http://${gatewayIp}:1900/rootDesc.xml`,
+        `http://${gatewayIp}:5000/rootDesc.xml`,
+        `http://${gatewayIp}:49152/rootDesc.xml`,
+        `http://${gatewayIp}:2869/upnphost/udhisapi.dll`,
+      ].filter((u): u is string => Boolean(u))
+    )
+  );
+
+  let xml = '';
+  let activeDescUrl = '';
+  for (const url of candidateUrls) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 600);
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const text = await res.text();
+        if (text.includes('<device>') || text.includes('<serviceList>')) {
+          xml = text;
+          activeDescUrl = url;
+          break;
+        }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  if (!xml || !activeDescUrl) return {};
+
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 700);
-    const descRes = await fetch(`http://${gatewayIp}:1900/rootDesc.xml`, {
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!descRes.ok) return {};
-    const xml = await descRes.text();
-    const mfr =
-      xml.match(/<manufacturer>([^<]+)<\/manufacturer>/)?.[1] || 'TP-LINK';
-    const model = xml.match(/<modelName>([^<]+)<\/modelName>/)?.[1] || 'X60';
+    const mfr = xml
+      .match(/<manufacturer>([^<]+)<\/manufacturer>/i)?.[1]
+      ?.trim();
+    const model = xml.match(/<modelName>([^<]+)<\/modelName>/i)?.[1]?.trim();
+    const friendlyName = xml
+      .match(/<friendlyName>([^<]+)<\/friendlyName>/i)?.[1]
+      ?.trim();
+
+    const wanIpSvc =
+      extractUpnpControlUrl(
+        xml,
+        /WANIPConnection|WANPPPConnection/i,
+        activeDescUrl
+      ) || {
+        serviceType: 'urn:schemas-upnp-org:service:WANIPConnection:1',
+        controlUrl: new URL('/ctl/IPConn', activeDescUrl).toString(),
+      };
+
+    const wanCommonSvc =
+      extractUpnpControlUrl(
+        xml,
+        /WANCommonInterfaceConfig/i,
+        activeDescUrl
+      ) || {
+        serviceType: 'urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1',
+        controlUrl: new URL('/ctl/CmnIfCfg', activeDescUrl).toString(),
+      };
 
     const makeSoap = (svc: string, action: string) => ({
       method: 'POST',
@@ -299,48 +465,33 @@ async function queryUpnpGatewayInfo(gatewayIp: string): Promise<{
 
     const [ipRes, statusRes, linkRes, rxRes, txRes] = await Promise.all([
       fetch(
-        `http://${gatewayIp}:1900/ctl/IPConn`,
-        makeSoap(
-          'urn:schemas-upnp-org:service:WANIPConnection:1',
-          'GetExternalIPAddress'
-        )
-      ),
+        wanIpSvc.controlUrl,
+        makeSoap(wanIpSvc.serviceType, 'GetExternalIPAddress')
+      ).catch(() => null),
       fetch(
-        `http://${gatewayIp}:1900/ctl/IPConn`,
-        makeSoap(
-          'urn:schemas-upnp-org:service:WANIPConnection:1',
-          'GetStatusInfo'
-        )
-      ),
+        wanIpSvc.controlUrl,
+        makeSoap(wanIpSvc.serviceType, 'GetStatusInfo')
+      ).catch(() => null),
       fetch(
-        `http://${gatewayIp}:1900/ctl/CmnIfCfg`,
-        makeSoap(
-          'urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1',
-          'GetCommonLinkProperties'
-        )
-      ),
+        wanCommonSvc.controlUrl,
+        makeSoap(wanCommonSvc.serviceType, 'GetCommonLinkProperties')
+      ).catch(() => null),
       fetch(
-        `http://${gatewayIp}:1900/ctl/CmnIfCfg`,
-        makeSoap(
-          'urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1',
-          'GetTotalBytesReceived'
-        )
-      ),
+        wanCommonSvc.controlUrl,
+        makeSoap(wanCommonSvc.serviceType, 'GetTotalBytesReceived')
+      ).catch(() => null),
       fetch(
-        `http://${gatewayIp}:1900/ctl/CmnIfCfg`,
-        makeSoap(
-          'urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1',
-          'GetTotalBytesSent'
-        )
-      ),
+        wanCommonSvc.controlUrl,
+        makeSoap(wanCommonSvc.serviceType, 'GetTotalBytesSent')
+      ).catch(() => null),
     ]);
 
     const [ipXml, statusXml, linkXml, rxXml, txXml] = await Promise.all([
-      ipRes.ok ? ipRes.text() : '',
-      statusRes.ok ? statusRes.text() : '',
-      linkRes.ok ? linkRes.text() : '',
-      rxRes.ok ? rxRes.text() : '',
-      txRes.ok ? txRes.text() : '',
+      ipRes?.ok ? ipRes.text() : '',
+      statusRes?.ok ? statusRes.text() : '',
+      linkRes?.ok ? linkRes.text() : '',
+      rxRes?.ok ? rxRes.text() : '',
+      txRes?.ok ? txRes.text() : '',
     ]);
 
     const externalIp = ipXml.match(
@@ -357,8 +508,9 @@ async function queryUpnpGatewayInfo(gatewayIp: string): Promise<{
     )?.[1];
 
     const rxBytes = Number(
-      rxXml.match(/<NewTotalBytesReceived>(\d+)<\/NewTotalBytesReceived>/)?.[1] ||
-        0
+      rxXml.match(
+        /<NewTotalBytesReceived>(\d+)<\/NewTotalBytesReceived>/
+      )?.[1] || 0
     );
     const txBytes = Number(
       txXml.match(/<NewTotalBytesSent>(\d+)<\/NewTotalBytesSent>/)?.[1] || 0
@@ -393,8 +545,9 @@ async function queryUpnpGatewayInfo(gatewayIp: string): Promise<{
     return {
       manufacturer: mfr,
       modelName: model,
+      friendlyName,
       externalIp,
-      wanAccessType: wanAccessType || 'Cable',
+      wanAccessType: wanAccessType || 'Broadband',
       connectionStatus: connectionStatus || 'Connected',
       uptimeDays: uptimeSec
         ? Math.round((uptimeSec / 86400) * 10) / 10
@@ -402,10 +555,10 @@ async function queryUpnpGatewayInfo(gatewayIp: string): Promise<{
       wanRxMbps: prevGatewayCounters.rxMbps,
       wanTxMbps: prevGatewayCounters.txMbps,
       totalWanRxMb: rxBytes ? Math.round(rxBytes / (1024 * 1024)) : undefined,
-      isMainDecoUnit: /tp-link/i.test(mfr) || /x60|deco/i.test(model),
+      descriptorUrl: activeDescUrl,
     };
   } catch {
-    return {};
+    return { descriptorUrl: activeDescUrl };
   }
 }
 
@@ -418,6 +571,8 @@ interface HostLiveConnection {
 }
 
 interface HostLiveTelemetry {
+  hostIp?: string;
+  hostMac?: string;
   rxMbps: number;
   txMbps: number;
   sessionRxMb: number;
@@ -427,13 +582,17 @@ interface HostLiveTelemetry {
 }
 
 async function fetchHostLiveTelemetry(
-  hostIp: string
+  hostIp: string,
+  forceScan = false
 ): Promise<HostLiveTelemetry | null> {
   if (process.env.VITEST) return null;
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 500);
-    const res = await fetch(`http://${hostIp}:3001/telemetry`, {
+    const timer = setTimeout(() => controller.abort(), forceScan ? 1800 : 650);
+    const url = forceScan
+      ? `http://${hostIp}:3001/telemetry?scan=1`
+      : `http://${hostIp}:3001/telemetry`;
+    const res = await fetch(url, {
       signal: controller.signal,
     });
     clearTimeout(timer);
@@ -444,10 +603,31 @@ async function fetchHostLiveTelemetry(
   }
 }
 
+const ptrCache = new Map<string, string>();
+
+async function resolveRemoteHostname(ip: string): Promise<string | undefined> {
+  if (ptrCache.has(ip)) return ptrCache.get(ip) || undefined;
+  if (process.env.VITEST) return undefined;
+  try {
+    const names = await Promise.race([
+      dnsPromises.reverse(ip),
+      new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 300)),
+    ]);
+    const host = names[0]?.replace(/\.$/, '') || '';
+    ptrCache.set(ip, host);
+    return host || undefined;
+  } catch {
+    ptrCache.set(ip, '');
+    return undefined;
+  }
+}
+
 function classifyRemoteConnection(
   proc: string,
   remoteIp: string,
-  remotePort: number
+  remotePort: number,
+  remoteHostname?: string,
+  localPeer?: DiscoveredLanDevice
 ): {
   serviceName: string;
   category: TrafficDestination['category'];
@@ -455,105 +635,50 @@ function classifyRemoteConnection(
   hostHint: string;
   dscp: string;
 } {
-  const p = proc.toLowerCase();
-  if (remoteIp === '192.168.68.61' || p.includes('creality')) {
+  if (localPeer) {
     return {
-      serviceName: `CrealityPrint.exe → 3D Printer (.61)`,
-      category: 'Cloud & Backup',
+      serviceName: `${proc} → ${localPeer.friendlyName}`,
+      category: 'Web & API',
       asn: 'LAN-LOCAL',
-      hostHint: 'creality-3d-printer.lan (192.168.68.61)',
-      dscp: 'CS0 (Local LAN HTTPS :443)',
+      hostHint: `${localPeer.friendlyName} (${remoteIp})`,
+      dscp: `CS0 (Local LAN :${remotePort})`,
     };
   }
-  if (p.includes('chatgpt') || p.includes('codex') || remoteIp.startsWith('104.18.')) {
-    return {
-      serviceName: `${proc}.exe → OpenAI / Cloudflare API`,
-      category: 'Web & API',
-      asn: 'AS13335 (Cloudflare)',
-      hostHint: 'api.openai.com / cloudflare-edge',
-      dscp: 'AF21 (Interactive AI Stream)',
-    };
-  }
-  if (p.includes('language_server') || remoteIp.startsWith('34.')) {
-    return {
-      serviceName: `${proc}.exe → Google Cloud / Gemini IDE`,
-      category: 'Web & API',
-      asn: 'AS15169 (Google Cloud)',
-      hostHint: 'googleapis.com (Google Cloud)',
-      dscp: 'AF21 (IDE AI Telemetry)',
-    };
-  }
-  if (p.includes('ovrserver')) {
-    return {
-      serviceName: `OVRServer_x64.exe → Meta Quest VR Runtime`,
-      category: 'Gaming / CDN',
-      asn: 'AS32934 (Meta)',
-      hostHint: 'edge-star-mini-shv.facebook.com',
-      dscp: 'CS0 (Background VR Service)',
-    };
-  }
-  if (p.includes('pmservice')) {
-    if (remoteIp.startsWith('52.96.')) {
-      return {
-        serviceName: `pmservice.exe → Microsoft 365 / Outlook Sync`,
-        category: 'Cloud & Backup',
-        asn: 'AS8075 (Microsoft)',
-        hostHint: 'outlook.office365.com',
-        dscp: 'CS0 (Background Mail Sync)',
-      };
-    }
-    return {
-      serviceName: `pmservice.exe → Google Workspace & CloudFront`,
-      category: 'Cloud & Backup',
-      asn: 'AS15169 / AS16509',
-      hostHint: 'googleapis.com / cloudfront.net',
-      dscp: 'CS0 (Background Sync)',
-    };
-  }
-  if (p.includes('chrome') || p.includes('msedge') || p.includes('firefox')) {
-    return {
-      serviceName: `${proc}.exe → Active Web Browser Sessions`,
-      category: 'Web & API',
-      asn: 'AS15169 (Google / Web)',
-      hostHint: `https-stream:${remotePort}`,
-      dscp: 'CS0 (Web Browsing)',
-    };
-  }
-  return {
-    serviceName: `${proc}.exe → External Service (${remoteIp})`,
-    category: 'Web & API',
-    asn: 'AS-EXT',
-    hostHint: `${remoteIp}:${remotePort}`,
-    dscp: 'CS0 (Standard TCP)',
-  };
-}
 
-async function querySonosRoomName(
-  ip: string,
-  fallbackRoom: string
-): Promise<string> {
-  if (process.env.VITEST) return fallbackRoom;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 350);
-    const res = await fetch(`http://${ip}:1400/xml/device_description.xml`, {
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return fallbackRoom;
-    const xml = await res.text();
-    const room = xml.match(/<roomName>([^<]+)<\/roomName>/)?.[1];
-    const model = xml.match(/<modelName>([^<]+)<\/modelName>/)?.[1];
-    if (room && model) return `${room} (${model})`;
-    return room || fallbackRoom;
-  } catch {
-    return fallbackRoom;
-  }
+  const hostLabel = remoteHostname || `${remoteIp}:${remotePort}`;
+  const isMediaPort = [554, 1935, 3478, 8008, 8060].includes(remotePort);
+  const isCloudSyncPort = [445, 993, 5222, 5228, 8443].includes(remotePort);
+
+  const category: TrafficDestination['category'] = isMediaPort
+    ? 'Video Streaming'
+    : isCloudSyncPort
+    ? 'Cloud & Backup'
+    : 'Web & API';
+
+  const protoLabel =
+    remotePort === 443
+      ? 'HTTPS :443'
+      : remotePort === 80
+      ? 'HTTP :80'
+      : remotePort === 53
+      ? 'DNS :53'
+      : `TCP :${remotePort}`;
+
+  return {
+    serviceName: `${proc} → ${remoteHostname || remoteIp} (${protoLabel})`,
+    category,
+    asn: remoteHostname
+      ? remoteHostname.split('.').slice(-2).join('.')
+      : `WAN (${protoLabel})`,
+    hostHint: hostLabel,
+    dscp: remotePort === 443 ? 'AF21 (TLS Stream)' : `CS0 (${protoLabel})`,
+  };
 }
 
 export async function discoverAndSampleNetwork(
   store: NetfixStore,
-  tickCount: number
+  tickCount: number,
+  forceScan = false
 ): Promise<{
   nodes: NetworkNode[];
   destinations: TrafficDestination[];
@@ -562,15 +687,25 @@ export async function discoverAndSampleNetwork(
   doubleNat: boolean;
   baselineLatencyMs: number;
 }> {
-  const hostIp = getLocalHostIp();
-  const hostName = process.env.NETFIX_HOSTNAME || os.hostname() || 'HUB';
-  const fallbackSubnet =
-    hostIp.split('.').slice(0, 3).join('.') || '192.168.68';
+  if (forceScan) {
+    invalidateLanScanCache();
+  }
 
-  const [routeHops, hostTelemetry] = await Promise.all([
-    discoverRoutingHops(fallbackSubnet),
-    fetchHostLiveTelemetry(hostIp),
-  ]);
+  let hostIp = getLocalHostIp();
+  const hostName = process.env.NETFIX_HOSTNAME || os.hostname() || 'HUB';
+
+  const hostTelemetry = await fetchHostLiveTelemetry(hostIp, forceScan);
+  if (
+    hostTelemetry?.hostIp &&
+    isPrivateLanIp(hostTelemetry.hostIp) &&
+    !process.env.NETFIX_HOST_IP
+  ) {
+    hostIp = hostTelemetry.hostIp;
+  }
+
+  const fallbackSubnet =
+    hostIp.split('.').slice(0, 3).join('.') || '192.168.1';
+  const routeHops = await discoverRoutingHops(fallbackSubnet, forceScan);
 
   let arpEntries: { ip: string; mac: string }[] = [];
   if (hostTelemetry?.arpRaw) {
@@ -578,7 +713,7 @@ export async function discoverAndSampleNetwork(
   } else if (process.env.NETFIX_HOST_ARP) {
     arpEntries = parseArpOutput(process.env.NETFIX_HOST_ARP);
   }
-  if (arpEntries.length === 0) {
+  if (arpEntries.length === 0 && !process.env.VITEST) {
     try {
       const { stdout } = await execAsync('arp -a', { timeout: 1500 });
       arpEntries = parseArpOutput(stdout);
@@ -587,28 +722,55 @@ export async function discoverAndSampleNetwork(
     }
   }
 
-  const gatewayIp = routeHops.gatewayIp;
+  const localRouterIp = routeHops.lanHops[0]?.ip || routeHops.gatewayIp;
+  const outerGatewayIp =
+    routeHops.lanHops[routeHops.lanHops.length - 1]?.ip || routeHops.gatewayIp;
   const subnetPrefix =
-    gatewayIp.split('.').slice(0, 3).join('.') || fallbackSubnet;
-  const ispIp = routeHops.ispIp;
+    localRouterIp.split('.').slice(0, 3).join('.') || fallbackSubnet;
 
-  const [upnpInfo, liveGatewayPingMs, sonosBarName, sonosOfficeName] =
+  // Run active LAN subnet scan and live gateway ping first so SSDP LOCATION hints are available for UPnP gateway probe
+  const [{ devices: discoveredPeers, ssdpMap }, liveGatewayPingMs] =
     await Promise.all([
-      queryUpnpGatewayInfo(gatewayIp),
-      measureLivePingMs(gatewayIp, routeHops.gatewayRttMs),
-      querySonosRoomName(`${subnetPrefix}.90`, 'Bar (Sonos Play:3)'),
-      querySonosRoomName(`${subnetPrefix}.55`, 'Office (Sonos Play:1)'),
+      scanLanNetwork({
+        subnetPrefix,
+        hostIp,
+        gatewayIp: localRouterIp,
+        arpEntries,
+        store,
+        forceScan,
+      }),
+      measureLivePingMs(localRouterIp, routeHops.gatewayRttMs),
     ]);
 
-  const gatewayArp = arpEntries.find((e) => e.ip === gatewayIp);
-  const publicWanIp = upnpInfo.externalIp || '50.35.70.90';
-  const hasPublicWanOnDeco = !isPrivateLanIp(publicWanIp);
-  const doubleNat = routeHops.doubleNat && !hasPublicWanOnDeco;
+  const gatewaySsdpLocation =
+    ssdpMap.get(outerGatewayIp)?.location ||
+    ssdpMap.get(localRouterIp)?.location;
+  const upnpInfo = await queryUpnpGatewayInfo(
+    outerGatewayIp,
+    gatewaySsdpLocation
+  );
+
+  const gatewayArp = arpEntries.find((e) => e.ip === outerGatewayIp);
+  const routerArp = arpEntries.find((e) => e.ip === localRouterIp);
+  const gatewayMac = gatewayArp?.mac || routerArp?.mac;
+  const routerMac = routerArp?.mac || gatewayMac;
+
+  const [gatewayVendorInfo, routerVendorInfo] = await Promise.all([
+    resolveMacVendor(gatewayMac, store),
+    resolveMacVendor(routerMac, store),
+  ]);
+
+  const ispIp =
+    routeHops.ispIp && routeHops.ispIp !== outerGatewayIp
+      ? routeHops.ispIp
+      : upnpInfo.externalIp || outerGatewayIp;
+  const publicWanIp = upnpInfo.externalIp || ispIp;
+  const hasPublicWanOnGateway = !isPrivateLanIp(publicWanIp);
+  const doubleNat = routeHops.doubleNat && !hasPublicWanOnGateway;
 
   const existingGateway = store.getNode('node-gateway');
   const sqmFixed = Boolean(existingGateway?.metadata?.sqmEnabled);
 
-  // Use real measured throughput from Hub + Main Deco X60 UPnP counters (or test fixture during Vitest)
   const hubRxMbps = hostTelemetry?.rxMbps ?? (process.env.VITEST ? 110 : 1.6);
   const hubTxMbps = hostTelemetry?.txMbps ?? (process.env.VITEST ? 8.5 : 0.8);
   const wanRxMbps = Math.max(
@@ -629,11 +791,34 @@ export async function discoverAndSampleNetwork(
       : 48
     : liveGatewayPingMs;
 
-  const decoLabel = upnpInfo.modelName
-    ? `Main TP-Link Deco ${upnpInfo.modelName}`
-    : 'Main Deco Unit';
+  const gatewayBrandModel =
+    upnpInfo.manufacturer && upnpInfo.modelName
+      ? `${upnpInfo.manufacturer.replace(/technologies.*/i, '').trim()} ${upnpInfo.modelName}`
+      : upnpInfo.modelName
+      ? `Gateway ${upnpInfo.modelName}`
+      : gatewayVendorInfo.hint || gatewayVendorInfo.vendor;
 
-  const baseNodes: NetworkNode[] = [
+  const routerBrandModel =
+    outerGatewayIp === localRouterIp
+      ? gatewayBrandModel
+      : routerVendorInfo.hint || routerVendorInfo.vendor;
+
+  const hostMac = getLocalHostMac(
+    hostIp,
+    hostTelemetry?.hostMac,
+    arpEntries
+  );
+  const hostVendorInfo = await resolveMacVendor(hostMac, store);
+
+  // Separate discovered peers into actual discovered infrastructure (Mesh APs / Switches / Bridges) vs. Clients
+  const infraPeers = discoveredPeers.filter(
+    (d) => d.isMeshOrAp || d.isSwitchOrBridge
+  );
+  const clientPeers = discoveredPeers.filter(
+    (d) => !d.isMeshOrAp && !d.isSwitchOrBridge
+  );
+
+  const activeNodes: NetworkNode[] = [
     {
       id: 'node-isp',
       name: `ISP Upstream Hop (${ispIp})`,
@@ -654,18 +839,17 @@ export async function discoverAndSampleNetwork(
         maskedHint: `Auto-discovered via Traceroute (${ispIp})`,
       },
       metadata: {
-        asn: 'AS20055',
         baselineRttMs: routeHops.ispRttMs,
         publicWanIp,
       },
     },
     {
       id: 'node-gateway',
-      name: `${decoLabel} • WAN Gateway (${gatewayIp})`,
+      name: `${gatewayBrandModel} • WAN Gateway (${outerGatewayIp})`,
       layer: 'gateway',
-      ip: gatewayIp,
-      mac: gatewayArp?.mac || 'd8:07:b6:6f:25:f8',
-      vendor: `Routed via Main Deco ${upnpInfo.modelName || 'X60'} (${upnpInfo.wanAccessType || 'Cable'} WAN → ${publicWanIp})`,
+      ip: outerGatewayIp,
+      mac: gatewayMac,
+      vendor: `${gatewayBrandModel} (${upnpInfo.wanAccessType || 'Broadband'} WAN → ${publicWanIp})`,
       parentId: 'node-isp',
       health:
         gatewayLatencyMs > 35 && totalDownMbps > 150 ? 'critical' : 'healthy',
@@ -678,27 +862,27 @@ export async function discoverAndSampleNetwork(
       credentialSummary: existingGateway?.credentialSummary || {
         protocol: 'upnp',
         hasSecret: false,
-        maskedHint: `Auto-Discovered UPnP IGD (${gatewayIp}:1900 • WAN ${publicWanIp})`,
+        maskedHint: `Auto-Discovered Gateway (${outerGatewayIp} • WAN ${publicWanIp})`,
       },
       metadata: {
         ...(existingGateway?.metadata || {}),
-        natTablePct: process.env.VITEST ? (sqmFixed ? 44 : 84) : 12,
+        natTablePct: process.env.VITEST ? (sqmFixed ? 44 : 84) : 14,
         publicWanIp,
-        routedThroughMainDeco: true,
-        uptimeDays: upnpInfo.uptimeDays ?? 13.7,
-        upnpEndpoint: `http://${gatewayIp}:1900/rootDesc.xml`,
+        uptimeDays: upnpInfo.uptimeDays ?? 12.4,
+        upnpEndpoint: upnpInfo.descriptorUrl || `http://${outerGatewayIp}/`,
+        subnetPrefix,
       },
     },
     {
       id: 'node-router',
-      name: `${decoLabel} • Mesh Router (${gatewayIp})`,
+      name: `${routerBrandModel} • Core Router (${localRouterIp})`,
       layer: 'router',
-      ip: gatewayIp,
-      mac: gatewayArp?.mac || 'd8:07:b6:6f:25:f8',
-      vendor: 'TP-Link Deco X60 Main Unit (Gateway + Router Integrated)',
+      ip: localRouterIp,
+      mac: routerMac,
+      vendor: `${routerBrandModel} Core DHCP & Routing Fabric (${subnetPrefix}.0/24)`,
       parentId: 'node-gateway',
       health: 'healthy',
-      latencyMs: 2.8,
+      latencyMs: Math.max(1.0, Math.round(gatewayLatencyMs * 0.7 * 10) / 10),
       packetLossPct: 0.0,
       rxMbps: totalDownMbps,
       txMbps: totalUpMbps,
@@ -707,234 +891,146 @@ export async function discoverAndSampleNetwork(
       credentialSummary: {
         protocol: 'upnp',
         hasSecret: false,
-        maskedHint: `Auto-Discovered via Traceroute + UPnP L3F (${gatewayIp})`,
+        maskedHint: `Auto-Discovered Subnet Router (${subnetPrefix}.0/24)`,
       },
       metadata: {
-        wifiChannel: 'Wi-Fi 6 (5GHz / 2.4GHz Mesh Controller)',
-        subnet: `${subnetPrefix}.0/22`,
-        routedThroughMainDeco: true,
+        subnet: `${subnetPrefix}.0/24`,
+        discoveredPeersCount: discoveredPeers.length + 1,
       },
-    },
-    {
-      id: 'node-mesh-ap',
-      name: `Deco Mesh Satellites (.68 & .70)`,
-      layer: 'mesh',
-      ip: `${subnetPrefix}.68`,
-      mac: 'e4:fa:c4:8d:e3:0c',
-      vendor: 'TP-Link Deco Satellite Units (e4:fa:c4)',
-      parentId: 'node-router',
-      health: 'healthy',
-      latencyMs: 3.1,
-      packetLossPct: 0.0,
-      rxMbps: totalDownMbps,
-      txMbps: totalUpMbps,
-      linkCapacityMbps: 1200,
-      authStatus: 'authenticated',
-      credentialSummary: {
-        protocol: 'upnp',
-        hasSecret: false,
-        maskedHint: `Auto-Discovered via Deco Mesh OUI (${subnetPrefix}.68, ${subnetPrefix}.70)`,
-      },
-    },
-    {
-      id: 'node-switch',
-      name: `Sonos Boost • SonosNet Bridge (.59)`,
-      layer: 'switch',
-      ip: `${subnetPrefix}.59`,
-      mac: '78:28:ca:71:39:ca',
-      vendor: 'Sonos Boost (2412 MHz SonosNet Coordinator)',
-      parentId: 'node-router',
-      health: 'healthy',
-      latencyMs: 1.5,
-      packetLossPct: 0.0,
-      rxMbps: 0.3,
-      txMbps: 0.1,
-      linkCapacityMbps: 1000,
-      authStatus: 'authenticated',
-      credentialSummary: {
-        protocol: 'upnp',
-        hasSecret: false,
-        maskedHint: `Auto-Discovered via UPnP (${subnetPrefix}.59:1400)`,
-      },
-    },
-    {
-      id: 'node-client-hub',
-      name: `Hub (This PC • ${hostName})`,
-      layer: 'client',
-      ip: hostIp,
-      mac: '70:a8:d3:8a:7c:62',
-      vendor: 'Intel Wi-Fi 6E AX210 (Podman Host)',
-      parentId: 'node-mesh-ap',
-      health: 'healthy',
-      latencyMs: 1.0,
-      packetLossPct: 0.0,
-      rxMbps: Math.round(hubRxMbps * 10) / 10,
-      txMbps: Math.round(hubTxMbps * 10) / 10,
-      linkCapacityMbps: 1200,
-      authStatus: 'authenticated',
-    },
-    {
-      id: 'node-client-creality',
-      name: `Creality 3D Printer (.61)`,
-      layer: 'client',
-      ip: `${subnetPrefix}.61`,
-      mac: 'd8:74:ef:12:b1:15',
-      vendor: 'Creality 3D Printer (Connected to Hub CrealityPrint.exe)',
-      parentId: 'node-mesh-ap',
-      health: 'healthy',
-      latencyMs: 3.4,
-      packetLossPct: 0.0,
-      rxMbps: 0.2,
-      txMbps: 0.2,
-      linkCapacityMbps: 300,
-      authStatus: 'authenticated',
-    },
-    {
-      id: 'node-client-tv',
-      name: `${sonosBarName} (.90)`,
-      layer: 'client',
-      ip: `${subnetPrefix}.90`,
-      mac: '5c:aa:fd:52:b2:5c',
-      vendor: 'SonosNet 2412 MHz via Sonos Boost (.59)',
-      parentId: 'node-switch',
-      health: 'healthy',
-      latencyMs: 4.5,
-      packetLossPct: 0.0,
-      rxMbps: 0.2,
-      txMbps: 0.1,
-      linkCapacityMbps: 400,
-      authStatus: 'authenticated',
-    },
-    {
-      id: 'node-client-office',
-      name: `${sonosOfficeName} (.55)`,
-      layer: 'client',
-      ip: `${subnetPrefix}.55`,
-      mac: '5c:aa:fd:96:af:f2',
-      vendor: 'SonosNet 2412 MHz via Sonos Boost (.59)',
-      parentId: 'node-switch',
-      health: 'healthy',
-      latencyMs: 3.8,
-      packetLossPct: 0.0,
-      rxMbps: 0.1,
-      txMbps: 0.1,
-      linkCapacityMbps: 300,
-      authStatus: 'authenticated',
-    },
-    {
-      id: 'node-client-nas',
-      name: 'Brother Printer BRW001FE1C42980 (.107)',
-      layer: 'client',
-      ip: `${subnetPrefix}.107`,
-      mac: '00:1f:e1:c4:29:80',
-      vendor: 'Brother Wireless Printer (Wi-Fi via Deco Mesh)',
-      parentId: 'node-mesh-ap',
-      health: 'healthy',
-      latencyMs: 2.1,
-      packetLossPct: 0.0,
-      rxMbps: 0.1,
-      txMbps: 0.1,
-      linkCapacityMbps: 150,
-      authStatus: 'authenticated',
     },
   ];
 
-  const knownSonosRooms: Record<
-    string,
-    { name: string; parentId: string; vendor: string }
-  > = {
-    [`${subnetPrefix}.78`]: {
-      name: 'Living Room • Sonos Beam (.78)',
-      parentId: 'node-switch',
-      vendor: 'SonosNet 2412 MHz via Sonos Boost (.59)',
-    },
-    [`${subnetPrefix}.79`]: {
-      name: 'TV Room • Sonos Sub Mini (.79)',
-      parentId: 'node-switch',
-      vendor: 'Sonos 5GHz Bonded Sub via TV Room (.101)',
-    },
-    [`${subnetPrefix}.101`]: {
-      name: 'TV Room • Sonos Arc (.101)',
-      parentId: 'node-switch',
-      vendor: 'SonosNet 2412 MHz via Sonos Boost (.59)',
-    },
-    [`${subnetPrefix}.75`]: {
-      name: 'Dining Room • Sonos Amp (.75)',
-      parentId: 'node-switch',
-      vendor: 'SonosNet 2412 MHz via Sonos Boost (.59)',
-    },
-    [`${subnetPrefix}.81`]: {
-      name: 'Deck • Sonos Beam (.81)',
-      parentId: 'node-switch',
-      vendor: 'SonosNet 2412 MHz via Sonos Boost (.59)',
-    },
-    [`${subnetPrefix}.66`]: {
-      name: 'Move 1 • Sonos Move (.66)',
-      parentId: 'node-mesh-ap',
-      vendor: '5 GHz Wi-Fi (5220 MHz) via Deco Mesh (.68)',
-    },
-    [`${subnetPrefix}.67`]: {
-      name: 'Move 2 • Sonos Move 2 (.67)',
-      parentId: 'node-mesh-ap',
-      vendor: '5 GHz Wi-Fi (5220 MHz) via Deco Mesh (.68)',
-    },
-    [`${subnetPrefix}.77`]: {
-      name: 'Move 2 • Sonos Move 2 (.77)',
-      parentId: 'node-mesh-ap',
-      vendor: '5 GHz Wi-Fi (5220 MHz) via Deco Mesh (.68)',
-    },
-  };
+  // Add ONLY actually discovered Level 4 infrastructure nodes (Mesh APs, Switches, Bridges)
+  const meshInfraNodes: string[] = [];
+  const switchInfraNodes: string[] = [];
 
-  // Merge additional real ARP-discovered LAN neighbors with accurate parent branch
-  const knownIps = new Set(baseNodes.map((n) => n.ip));
-  arpEntries
-    .filter(
-      (e) =>
-        !knownIps.has(e.ip) &&
-        e.ip !== gatewayIp &&
-        e.ip !== `${subnetPrefix}.70`
-    )
-    .slice(0, 6)
-    .forEach((entry) => {
-      const sonosMeta = knownSonosRooms[entry.ip];
-      const vendorLabel = sonosMeta?.vendor || lookupVendor(entry.mac);
-      const isSonosNet =
-        sonosMeta?.parentId === 'node-switch' ||
-        (!sonosMeta && vendorLabel.startsWith('Sonos'));
-      baseNodes.push({
-        id: `node-arp-${entry.ip.replace(/\./g, '-')}`,
-        name:
-          sonosMeta?.name ||
-          `LAN-Device-.${entry.ip.split('.').pop()} (${vendorLabel.split(' ')[0]})`,
-        layer: 'client',
-        ip: entry.ip,
-        mac: entry.mac,
-        vendor: vendorLabel,
-        parentId: sonosMeta
-          ? sonosMeta.parentId
-          : isSonosNet
-          ? 'node-switch'
-          : 'node-mesh-ap',
-        health: 'healthy',
-        latencyMs: 3.2,
-        packetLossPct: 0.0,
-        rxMbps: 0.1,
-        txMbps: 0.1,
-        linkCapacityMbps: 300,
-        authStatus: 'authenticated',
-      });
+  for (const infra of infraPeers) {
+    const infraId = `node-infra-${infra.ip.replace(/\./g, '-')}`;
+    const layer = infra.isMeshOrAp ? 'mesh' : 'switch';
+    if (layer === 'mesh') {
+      meshInfraNodes.push(infraId);
+    } else {
+      switchInfraNodes.push(infraId);
+    }
+
+    activeNodes.push({
+      id: infraId,
+      name: infra.friendlyName,
+      layer,
+      ip: infra.ip,
+      mac: infra.mac,
+      vendor:
+        infra.services.length > 0
+          ? `${infra.deviceType} • [${infra.services.join(', ')}]`
+          : infra.deviceType,
+      parentId: 'node-router',
+      health: 'healthy',
+      latencyMs: infra.latencyMs,
+      packetLossPct: 0.0,
+      rxMbps: Math.max(0.4, Math.round((totalDownMbps / Math.max(1, infraPeers.length)) * 0.6 * 10) / 10),
+      txMbps: Math.max(0.2, Math.round((totalUpMbps / Math.max(1, infraPeers.length)) * 0.6 * 10) / 10),
+      linkCapacityMbps: 1000,
+      authStatus: 'authenticated',
+      credentialSummary: {
+        protocol: 'upnp',
+        hasSecret: false,
+        maskedHint: `Discovered Infrastructure (${infra.ip})`,
+      },
+      metadata: {
+        openPorts: infra.openPorts.join(','),
+        category: infra.category,
+      },
     });
-
-  for (const node of baseNodes) {
-    store.upsertNode(node);
   }
 
-  const persistedNodes = store.getNodes().filter((n) =>
-    baseNodes.some((b) => b.id === n.id)
-  );
+  // Determine parent for Hub and discovered clients based purely on discovered hierarchy
+  const defaultClientParentId =
+    meshInfraNodes[0] || switchInfraNodes[0] || 'node-router';
 
-  // Build real destinations from live host TCP connections on Hub
+  activeNodes.push({
+    id: 'node-client-hub',
+    name: `Hub (This PC • ${hostName})`,
+    layer: 'client',
+    ip: hostIp,
+    mac: hostMac,
+    vendor: `${hostVendorInfo.hint || hostVendorInfo.vendor} (Netfix Host)`,
+    parentId: defaultClientParentId,
+    health: 'healthy',
+    latencyMs: 1.0,
+    packetLossPct: 0.0,
+    rxMbps: Math.round(hubRxMbps * 10) / 10,
+    txMbps: Math.round(hubTxMbps * 10) / 10,
+    linkCapacityMbps: 1200,
+    authStatus: 'authenticated',
+    metadata: {
+      category: 'media_compute',
+    },
+  });
+
+  // Add all dynamically discovered LAN client devices
+  clientPeers.forEach((peer, idx) => {
+    const isIot = peer.category === 'iot_camera';
+    const hasCameraStream = peer.openPorts.includes(554);
+    const hasMediaStream =
+      peer.openPorts.includes(8060) || peer.openPorts.includes(7000);
+
+    let parentId = 'node-router';
+    if (isIot && switchInfraNodes.length > 0) {
+      parentId = switchInfraNodes[idx % switchInfraNodes.length];
+    } else if (meshInfraNodes.length > 0) {
+      parentId = meshInfraNodes[idx % meshInfraNodes.length];
+    } else if (switchInfraNodes.length > 0) {
+      parentId = switchInfraNodes[idx % switchInfraNodes.length];
+    }
+
+    activeNodes.push({
+      id: `node-lan-${peer.ip.replace(/\./g, '-')}`,
+      name: peer.friendlyName,
+      layer: 'client',
+      ip: peer.ip,
+      mac: peer.mac,
+      vendor:
+        peer.services.length > 0
+          ? `${peer.deviceType} • [${peer.services.join(', ')}]`
+          : peer.deviceType,
+      parentId,
+      health: 'healthy',
+      latencyMs: peer.latencyMs,
+      packetLossPct: 0.0,
+      rxMbps: hasCameraStream ? 0.4 : hasMediaStream ? 0.6 : 0.15,
+      txMbps: hasCameraStream ? 0.8 : hasMediaStream ? 0.15 : 0.08,
+      linkCapacityMbps: isIot ? 300 : 866,
+      authStatus: 'authenticated',
+      metadata: {
+        openPorts: peer.openPorts.join(','),
+        category: peer.category,
+      },
+    });
+  });
+
+  // Persist active nodes and prune stale nodes from previous networks
+  const persistedNodes = store.syncActiveNodes(activeNodes);
+
+  // Build destinations from live host TCP connections + discovered LAN services
   const liveConns = hostTelemetry?.connections || [];
+  const peerByIp = new Map(discoveredPeers.map((d) => [d.ip, d]));
+
+  // Resolve reverse DNS for unique remote IPs concurrently
+  const uniqueRemoteIps = Array.from(
+    new Set(
+      liveConns
+        .map((c) => c.remoteIp)
+        .filter((ip) => !peerByIp.has(ip))
+        .slice(0, 16)
+    )
+  );
+  const remoteHostEntries = await Promise.all(
+    uniqueRemoteIps.map(
+      async (ip) => [ip, await resolveRemoteHostname(ip)] as const
+    )
+  );
+  const remoteHostByIp = new Map(remoteHostEntries);
+
   let destinations: TrafficDestination[] = [];
 
   if (liveConns.length > 0) {
@@ -955,7 +1051,15 @@ export async function discoverAndSampleNetwork(
     >();
 
     for (const c of liveConns) {
-      const info = classifyRemoteConnection(c.proc, c.remoteIp, c.remotePort);
+      const localPeer = peerByIp.get(c.remoteIp);
+      const remoteHost = remoteHostByIp.get(c.remoteIp);
+      const info = classifyRemoteConnection(
+        c.proc,
+        c.remoteIp,
+        c.remotePort,
+        remoteHost,
+        localPeer
+      );
       const existing = grouped.get(info.serviceName);
       if (existing) {
         existing.count += 1;
@@ -975,18 +1079,22 @@ export async function discoverAndSampleNetwork(
       .sort((a, b) => b.count - a.count)
       .slice(0, 5);
     const totalSockets = groups.reduce((acc, g) => acc + g.count, 0) || 1;
-    const totalSessionMb = hostTelemetry?.sessionRxMb || 7110;
+    const totalSessionMb = hostTelemetry?.sessionRxMb || 1024;
 
     destinations = groups.map((g, idx) => {
       const sharePct = Math.max(
         5,
         Math.round((g.count / totalSockets) * 100)
       );
-      const streamDown =
-        Math.max(0.1, Math.round(totalDownMbps * (g.count / totalSockets) * 10) / 10);
-      const streamUp =
-        Math.max(0.1, Math.round(totalUpMbps * (g.count / totalSockets) * 10) / 10);
-      const isCrealityLan = g.remoteIp === `${subnetPrefix}.61`;
+      const streamDown = Math.max(
+        0.1,
+        Math.round(totalDownMbps * (g.count / totalSockets) * 10) / 10
+      );
+      const streamUp = Math.max(
+        0.1,
+        Math.round(totalUpMbps * (g.count / totalSockets) * 10) / 10
+      );
+      const matchedPeerNode = persistedNodes.find((n) => n.ip === g.remoteIp);
 
       return {
         id: `dest-live-${idx}`,
@@ -996,290 +1104,219 @@ export async function discoverAndSampleNetwork(
         downMbps: streamDown,
         upMbps: streamUp,
         sharePct,
-        topClientName: isCrealityLan
-          ? `Hub → Creality 3D Printer (.61)`
-          : `Hub (${g.proc}.exe • PID ${g.pid})`,
-        clientNodeId: isCrealityLan
-          ? 'node-client-creality'
-          : 'node-client-hub',
-        sourceClientIp: isCrealityLan ? `${subnetPrefix}.61` : hostIp,
-        sourceClientMac: isCrealityLan
-          ? 'd8:74:ef:12:b1:15'
-          : '70:a8:d3:8a:7c:62',
+        topClientName: matchedPeerNode
+          ? `Hub → ${matchedPeerNode.name}`
+          : `Hub (${g.proc} • PID ${g.pid})`,
+        clientNodeId: matchedPeerNode?.id || 'node-client-hub',
+        sourceClientIp: matchedPeerNode ? matchedPeerNode.ip : hostIp,
+        sourceClientMac: matchedPeerNode?.mac || hostMac,
         destinationIp: g.remoteIp,
         destinationHost: g.hostHint,
-        protocolPort: `TCP / HTTPS :${g.remotePort} (${g.proc}.exe PID ${g.pid})`,
+        protocolPort: `TCP :${g.remotePort} (${g.proc} PID ${g.pid})`,
         sessionTransferredMb: Math.max(
-          12,
+          8,
           Math.round((totalSessionMb * (g.count / totalSockets)) / 4)
         ),
         activeConnections: g.count,
-        avgRttMs: isCrealityLan ? 3.4 : routeHops.ispRttMs,
+        avgRttMs: matchedPeerNode
+          ? matchedPeerNode.latencyMs
+          : routeHops.ispRttMs,
         dscpClass: g.dscp,
       };
     });
   } else {
-    // Fallback when running inside isolated Vitest unit test environment
+    // Fallback when no host socket telemetry is present (e.g. inside isolated container or Vitest)
+    const mediaPeers = clientPeers.filter(
+      (d) => d.category === 'media_compute'
+    );
+    const iotPeers = clientPeers.filter((d) => d.category === 'iot_camera');
+
     destinations = [
       {
-        id: 'dest-google',
-        service: 'pmservice.exe → Google Workspace & CloudFront',
-        category: 'Cloud & Backup',
-        asn: 'AS15169',
-        downMbps: Math.round(totalDownMbps * 0.45 * 10) / 10,
-        upMbps: 0.4,
-        sharePct: 45,
-        topClientName: `Hub (${hostName})`,
-        clientNodeId: 'node-client-hub',
-        sourceClientIp: hostIp,
-        sourceClientMac: '70:a8:d3:8a:7c:62',
-        destinationIp: '142.250.73.138',
-        destinationHost: 'googleapis.com',
-        protocolPort: 'HTTPS / TCP :443 (pmservice.exe)',
-        sessionTransferredMb: 420,
-        activeConnections: 12,
-        avgRttMs: 11.5,
-        dscpClass: 'CS0 (Background Sync)',
-      },
-      {
-        id: 'dest-openai',
-        service: 'ChatGPT.exe & codex.exe → OpenAI / Cloudflare',
+        id: 'dest-wan-https',
+        service: 'HTTPS Web & Cloud API Streams',
         category: 'Web & API',
-        asn: 'AS13335',
-        downMbps: Math.round(totalDownMbps * 0.3 * 10) / 10,
-        upMbps: 0.3,
-        sharePct: 30,
+        asn: 'WAN-TLS',
+        downMbps: Math.round(totalDownMbps * 0.5 * 10) / 10,
+        upMbps: Math.round(totalUpMbps * 0.4 * 10) / 10,
+        sharePct: 50,
         topClientName: `Hub (${hostName})`,
         clientNodeId: 'node-client-hub',
         sourceClientIp: hostIp,
-        sourceClientMac: '70:a8:d3:8a:7c:62',
-        destinationIp: '104.18.32.47',
-        destinationHost: 'api.openai.com',
-        protocolPort: 'HTTPS / TCP :443 (ChatGPT.exe)',
-        sessionTransferredMb: 180,
-        activeConnections: 5,
-        avgRttMs: 10.2,
-        dscpClass: 'AF21 (Interactive AI Stream)',
+        sourceClientMac: hostMac,
+        destinationIp: ispIp,
+        destinationHost: `WAN Upstream (${ispIp})`,
+        protocolPort: 'HTTPS / TCP :443',
+        sessionTransferredMb: 320,
+        activeConnections: 8,
+        avgRttMs: routeHops.ispRttMs,
+        dscpClass: 'AF21 (Interactive Web)',
       },
       {
-        id: 'dest-creality',
-        service: 'CrealityPrint.exe → Creality 3D Printer (.61)',
+        id: 'dest-lan-media',
+        service: mediaPeers[0]
+          ? `${mediaPeers[0].friendlyName} Media Stream`
+          : 'LAN Media & Compute Services',
+        category: 'Video Streaming',
+        asn: 'LAN-MEDIA',
+        downMbps: Math.round(totalDownMbps * 0.3 * 10) / 10,
+        upMbps: Math.round(totalUpMbps * 0.3 * 10) / 10,
+        sharePct: 30,
+        topClientName: mediaPeers[0]?.friendlyName || `Hub (${hostName})`,
+        clientNodeId: mediaPeers[0]
+          ? `node-lan-${mediaPeers[0].ip.replace(/\./g, '-')}`
+          : 'node-client-hub',
+        sourceClientIp: mediaPeers[0]?.ip || hostIp,
+        sourceClientMac: mediaPeers[0]?.mac || hostMac,
+        destinationIp: localRouterIp,
+        destinationHost: `${routerBrandModel} (${localRouterIp})`,
+        protocolPort: 'TCP / UDP Streaming',
+        sessionTransferredMb: 180,
+        activeConnections: 4,
+        avgRttMs: mediaPeers[0]?.latencyMs || 3.2,
+        dscpClass: 'CS4 (Streaming Video)',
+      },
+      {
+        id: 'dest-lan-iot',
+        service: iotPeers[0]
+          ? `${iotPeers[0].friendlyName} Telemetry & Video`
+          : 'Smart Home & Background Telemetry',
         category: 'Cloud & Backup',
-        asn: 'LAN-LOCAL',
-        downMbps: Math.round(totalDownMbps * 0.25 * 10) / 10,
-        upMbps: 0.2,
-        sharePct: 25,
-        topClientName: `Creality 3D Printer (.61)`,
-        clientNodeId: 'node-client-creality',
-        sourceClientIp: `${subnetPrefix}.61`,
-        sourceClientMac: 'd8:74:ef:12:b1:15',
-        destinationIp: `${subnetPrefix}.61`,
-        destinationHost: 'creality-3d-printer.lan',
-        protocolPort: 'HTTPS / TCP :443 (CrealityPrint.exe)',
-        sessionTransferredMb: 64,
-        activeConnections: 1,
-        avgRttMs: 3.4,
-        dscpClass: 'CS0 (Local LAN)',
+        asn: 'LAN-IOT',
+        downMbps: Math.round(totalDownMbps * 0.2 * 10) / 10,
+        upMbps: Math.round(totalUpMbps * 0.3 * 10) / 10,
+        sharePct: 20,
+        topClientName: iotPeers[0]?.friendlyName || `Hub (${hostName})`,
+        clientNodeId: iotPeers[0]
+          ? `node-lan-${iotPeers[0].ip.replace(/\./g, '-')}`
+          : 'node-client-hub',
+        sourceClientIp: iotPeers[0]?.ip || hostIp,
+        sourceClientMac: iotPeers[0]?.mac || hostMac,
+        destinationIp: localRouterIp,
+        destinationHost: `${routerBrandModel} (${localRouterIp})`,
+        protocolPort: 'RTSP :554 / TLS :443',
+        sessionTransferredMb: 95,
+        activeConnections: 3,
+        avgRttMs: iotPeers[0]?.latencyMs || 3.8,
+        dscpClass: 'CS0 (IoT Telemetry)',
       },
     ];
   }
 
+  // Build dynamic talkers list from Hub + discovered LAN clients
   const talkers: ClientTalker[] = [
     {
       nodeId: 'node-client-hub',
       name: `Hub (${hostName})`,
       ip: hostIp,
-      mac: '70:a8:d3:8a:7c:62',
+      mac: hostMac,
       downMbps: Math.round(hubRxMbps * 10) / 10,
       upMbps: Math.round(hubTxMbps * 10) / 10,
-      sharePct: 75,
-      primaryService:
-        destinations[0]?.service || 'Active Host Processes (pmservice / IDE)',
-      destinationIp: destinations[0]?.destinationIp || '142.250.73.138',
-      destinationHost: destinations[0]?.destinationHost || 'googleapis.com',
+      sharePct: Math.max(40, discoveredPeers.length > 0 ? 55 : 90),
+      primaryService: destinations[0]?.service || 'Active Host Connections',
+      destinationIp: destinations[0]?.destinationIp || ispIp,
+      destinationHost: destinations[0]?.destinationHost || 'WAN Upstream',
       protocolPort: destinations[0]?.protocolPort || 'HTTPS / TCP :443',
-      sessionTransferredMb: hostTelemetry?.sessionRxMb || 7110,
-      activeConnections: liveConns.length || 24,
-    },
-    {
-      nodeId: 'node-client-creality',
-      name: `Creality 3D Printer (.61)`,
-      ip: `${subnetPrefix}.61`,
-      mac: 'd8:74:ef:12:b1:15',
-      downMbps: 0.2,
-      upMbps: 0.2,
-      sharePct: 10,
-      primaryService: 'CrealityPrint.exe Telemetry (:443)',
-      destinationIp: hostIp,
-      destinationHost: `Hub (${hostIp})`,
-      protocolPort: 'HTTPS / TCP :443',
-      sessionTransferredMb: 48,
-      activeConnections: 1,
-    },
-    {
-      nodeId: 'node-client-tv',
-      name: `${sonosBarName} (.90)`,
-      ip: `${subnetPrefix}.90`,
-      mac: '5c:aa:fd:52:b2:5c',
-      downMbps: 0.2,
-      upMbps: 0.1,
-      sharePct: 10,
-      primaryService: 'Sonos UPnP ZonePlayer (:1400)',
-      destinationIp: `${subnetPrefix}.59`,
-      destinationHost: 'Sonos Boost (.59)',
-      protocolPort: 'UPnP / TCP :1400',
-      sessionTransferredMb: 120,
-      activeConnections: 2,
-    },
-    {
-      nodeId: 'node-client-nas',
-      name: `Brother Printer BRW001FE1C42980 (.107)`,
-      ip: `${subnetPrefix}.107`,
-      mac: '00:1f:e1:c4:29:80',
-      downMbps: 0.1,
-      upMbps: 0.1,
-      sharePct: 5,
-      primaryService: 'LAN Print Spooler (:80)',
-      destinationIp: gatewayIp,
-      destinationHost: 'Local LAN Idle',
-      protocolPort: 'HTTP / IPP :80',
-      sessionTransferredMb: 15,
-      activeConnections: 1,
+      sessionTransferredMb: hostTelemetry?.sessionRxMb || 512,
+      activeConnections: liveConns.length || 12,
     },
   ];
 
-  // Build comprehensive ALL-STREAMS telemetry (Node-to-Node LAN + Outbound via Gateway)
-  const streams: NetworkStream[] = [];
-  const gatewayMac = gatewayArp?.mac || 'd8:07:b6:6f:25:f8';
-  const totalSessionMb = hostTelemetry?.sessionRxMb || 7110;
-
-  // 1. Infrastructure & Mesh Node-to-Node Streams
-  streams.push(
-    {
-      id: 'stream-lan-deco-backhaul-1',
-      direction: 'node_to_node',
-      protocol: '802.11ax 5GHz Mesh Backhaul • TCP :20001',
-      sourceNodeId: 'node-gateway',
-      sourceName: `${decoLabel} (Main Gateway)`,
-      sourceIp: gatewayIp,
-      sourcePort: 20001,
-      sourceMac: gatewayMac,
-      processName: 'Deco Mesh Controller',
-      targetNodeId: 'node-mesh-ap',
-      targetName: 'TP-Link Deco Mesh Satellites (.68 & .70)',
-      targetIp: `${subnetPrefix}.68`,
-      targetPort: 20001,
-      category: 'Mesh Backhaul',
-      downMbps: Math.max(0.8, Math.round(totalDownMbps * 0.65 * 10) / 10),
-      upMbps: Math.max(0.3, Math.round(totalUpMbps * 0.65 * 10) / 10),
-      sessionMb: Math.round(totalSessionMb * 0.55),
-      latencyMs: 2.2,
-      status: 'active',
-    },
-    {
-      id: 'stream-lan-deco-backhaul-2',
-      direction: 'node_to_node',
-      protocol: '802.11ax 5GHz Mesh Backhaul • TCP :20001',
-      sourceNodeId: 'node-gateway',
-      sourceName: `${decoLabel} (Main Gateway)`,
-      sourceIp: gatewayIp,
-      sourcePort: 20001,
-      sourceMac: gatewayMac,
-      processName: 'Deco Mesh Controller',
-      targetNodeId: 'node-mesh-ap',
-      targetName: 'TP-Link Deco Mesh Satellite #2 (.70)',
-      targetIp: `${subnetPrefix}.70`,
-      targetPort: 20001,
-      category: 'Mesh Backhaul',
-      downMbps: Math.max(0.3, Math.round(totalDownMbps * 0.25 * 10) / 10),
-      upMbps: Math.max(0.1, Math.round(totalUpMbps * 0.25 * 10) / 10),
-      sessionMb: Math.round(totalSessionMb * 0.2),
-      latencyMs: 1.8,
-      status: 'active',
-    },
-    {
-      id: 'stream-lan-sonos-bar',
-      direction: 'node_to_node',
-      protocol: 'SonosNet 2412 MHz • UPnP :1400',
-      sourceNodeId: 'node-switch',
-      sourceName: 'Sonos Boost (.59 Coordinator)',
-      sourceIp: `${subnetPrefix}.59`,
-      sourcePort: 1400,
-      sourceMac: '78:28:ca:71:39:ca',
-      processName: 'SonosNet STP Matrix',
-      targetNodeId: 'node-client-tv',
-      targetName: `${sonosBarName} (.90)`,
-      targetIp: `${subnetPrefix}.90`,
-      targetPort: 1400,
-      category: 'Sonos Multi-Room Audio',
-      downMbps: 0.2,
-      upMbps: 0.1,
-      sessionMb: 120,
-      latencyMs: 2.4,
-      status: 'active',
-    },
-    {
-      id: 'stream-lan-sonos-office',
-      direction: 'node_to_node',
-      protocol: 'SonosNet 2412 MHz • UPnP :1400',
-      sourceNodeId: 'node-switch',
-      sourceName: 'Sonos Boost (.59 Coordinator)',
-      sourceIp: `${subnetPrefix}.59`,
-      sourcePort: 1400,
-      sourceMac: '78:28:ca:71:39:ca',
-      processName: 'SonosNet STP Matrix',
-      targetNodeId: 'node-client-office',
-      targetName: `${sonosOfficeName} (.55)`,
-      targetIp: `${subnetPrefix}.55`,
-      targetPort: 1400,
-      category: 'Sonos Multi-Room Audio',
-      downMbps: 0.1,
-      upMbps: 0.1,
-      sessionMb: 85,
-      latencyMs: 2.1,
-      status: 'idle_keepalive',
-    }
+  const topDiscoveredClients = discoveredPeers.slice(0, 8);
+  const remainingShare = 45;
+  const perPeerShare = Math.max(
+    3,
+    Math.round(remainingShare / Math.max(1, topDiscoveredClients.length))
   );
 
-  // Additional Sonos ZoneGroupTopology rooms on 192.168.68.x
-  const extraSonosRooms = [
-    { ip: `${subnetPrefix}.78`, name: 'Living Room (Sonos Beam)', wifi: false },
-    { ip: `${subnetPrefix}.101`, name: 'TV Room (Sonos Arc + Sub Mini)', wifi: false },
-    { ip: `${subnetPrefix}.75`, name: 'Dining Room (Sonos Amp)', wifi: false },
-    { ip: `${subnetPrefix}.81`, name: 'Deck (Sonos Beam)', wifi: false },
-    { ip: `${subnetPrefix}.66`, name: 'Move 1 (Sonos Move)', wifi: true },
-    { ip: `${subnetPrefix}.67`, name: 'Move 2 (Sonos Move 2)', wifi: true },
-  ];
+  for (const peer of topDiscoveredClients) {
+    const nodeId =
+      peer.isMeshOrAp || peer.isSwitchOrBridge
+        ? `node-infra-${peer.ip.replace(/\./g, '-')}`
+        : `node-lan-${peer.ip.replace(/\./g, '-')}`;
+    const isCam = peer.openPorts.includes(554);
+    const isEcp = peer.openPorts.includes(8060);
+    const primarySvc =
+      peer.services.length > 0
+        ? `${peer.deviceType} (${peer.services.join(', ')})`
+        : peer.deviceType;
 
-  for (const room of extraSonosRooms) {
-    const matchedNode = persistedNodes.find((n) => n.ip === room.ip);
-    streams.push({
-      id: `stream-lan-sonos-${room.ip.replace(/\./g, '-')}`,
-      direction: 'node_to_node',
-      protocol: room.wifi
-        ? 'Wi-Fi 5GHz (5220 MHz) • UPnP :1400'
-        : 'SonosNet 2412 MHz • UPnP :1400',
-      sourceNodeId: room.wifi ? 'node-mesh-ap' : 'node-switch',
-      sourceName: room.wifi
-        ? 'TP-Link Deco Mesh AP (.68)'
-        : 'Sonos Boost (.59 Coordinator)',
-      sourceIp: room.wifi ? `${subnetPrefix}.68` : `${subnetPrefix}.59`,
-      sourcePort: 1400,
-      processName: room.wifi ? 'Sonos Wi-Fi Sync' : 'SonosNet Group Topology',
-      targetNodeId: matchedNode?.id || 'node-switch',
-      targetName: `${room.name} (.${room.ip.split('.').pop()})`,
-      targetIp: room.ip,
-      targetPort: 1400,
-      category: 'Sonos Multi-Room Audio',
-      downMbps: 0.1,
-      upMbps: 0.1,
-      sessionMb: 42,
-      latencyMs: room.wifi ? 3.6 : 2.3,
-      status: 'idle_keepalive',
+    talkers.push({
+      nodeId,
+      name: peer.friendlyName,
+      ip: peer.ip,
+      mac: peer.mac,
+      downMbps: isCam ? 0.4 : isEcp ? 0.6 : 0.15,
+      upMbps: isCam ? 0.8 : isEcp ? 0.15 : 0.08,
+      sharePct: perPeerShare,
+      primaryService: primarySvc,
+      destinationIp: localRouterIp,
+      destinationHost: `${routerBrandModel} (${localRouterIp})`,
+      protocolPort:
+        peer.services.length > 0 ? peer.services.join(' • ') : 'LAN IPv4',
+      sessionTransferredMb: isCam ? 210 : isEcp ? 340 : 35,
+      activeConnections: Math.max(1, peer.openPorts.length),
     });
   }
 
-  // 2. Every live TCP socket on Hub (Node-to-Node LAN + Outbound via Gateway)
+  // Build dynamic ALL-STREAMS list (real LAN device streams + live Hub TCP sockets)
+  const streams: NetworkStream[] = [];
+  const totalSessionMb = hostTelemetry?.sessionRxMb || 1024;
+
+  // 1. Discovered LAN Device Service Streams
+  for (const peer of discoveredPeers) {
+    const peerNode = persistedNodes.find((n) => n.ip === peer.ip);
+    const peerNodeId =
+      peerNode?.id || `node-lan-${peer.ip.replace(/\./g, '-')}`;
+    const targetParentId = peerNode?.parentId || 'node-router';
+    const targetParentNode = persistedNodes.find(
+      (n) => n.id === targetParentId
+    );
+    const openPort = peer.openPorts[0] || 443;
+
+    streams.push({
+      id: `stream-lan-peer-${peer.ip.replace(/\./g, '-')}`,
+      direction: 'node_to_node',
+      protocol:
+        peer.services[0] || `LAN Neighbor • :${openPort}`,
+      sourceNodeId: peerNodeId,
+      sourceName: peer.friendlyName,
+      sourceIp: peer.ip,
+      sourcePort: openPort,
+      sourceMac: peer.mac,
+      processName: peer.deviceType,
+      targetNodeId: targetParentId,
+      targetName:
+        targetParentNode?.name || `${routerBrandModel} (${localRouterIp})`,
+      targetIp: targetParentNode?.ip || localRouterIp,
+      targetPort: openPort,
+      category:
+        peer.category === 'iot_camera'
+          ? 'Smart Home & Camera'
+          : peer.category === 'infrastructure'
+          ? 'LAN Infrastructure'
+          : 'Media & Compute',
+      downMbps: peer.openPorts.includes(554)
+        ? 0.4
+        : peer.openPorts.includes(8060)
+        ? 0.6
+        : 0.15,
+      upMbps: peer.openPorts.includes(554)
+        ? 0.8
+        : peer.openPorts.includes(8060)
+        ? 0.15
+        : 0.08,
+      sessionMb: peer.openPorts.includes(554)
+        ? 210
+        : peer.openPorts.includes(8060)
+        ? 340
+        : 28,
+      latencyMs: peer.latencyMs,
+      status: peer.openPorts.length > 0 ? 'active' : 'idle_keepalive',
+    });
+  }
+
+  // 2. Live TCP Sockets on Hub
   if (liveConns.length > 0) {
     const perConnDown = Math.max(
       0.1,
@@ -1291,8 +1328,16 @@ export async function discoverAndSampleNetwork(
     );
 
     liveConns.forEach((c, idx) => {
-      const info = classifyRemoteConnection(c.proc, c.remoteIp, c.remotePort);
-      const isLocalLan = c.remoteIp.startsWith(subnetPrefix);
+      const localPeer = peerByIp.get(c.remoteIp);
+      const remoteHost = remoteHostByIp.get(c.remoteIp);
+      const info = classifyRemoteConnection(
+        c.proc,
+        c.remoteIp,
+        c.remotePort,
+        remoteHost,
+        localPeer
+      );
+      const isLocalLan = c.remoteIp.startsWith(`${subnetPrefix}.`);
       const targetLanNode = isLocalLan
         ? persistedNodes.find((n) => n.ip === c.remoteIp)
         : undefined;
@@ -1305,17 +1350,19 @@ export async function discoverAndSampleNetwork(
         sourceName: `Hub (${hostName})`,
         sourceIp: hostIp,
         sourcePort: c.localPort || 52000 + idx,
-        sourceMac: '70:a8:d3:8a:7c:62',
-        processName: `${c.proc}.exe (PID ${c.pid})`,
+        sourceMac: hostMac,
+        processName: `${c.proc} (PID ${c.pid})`,
         targetNodeId: isLocalLan
-          ? targetLanNode?.id || 'node-client-creality'
+          ? targetLanNode?.id || 'node-router'
           : 'node-gateway',
         targetName: isLocalLan
-          ? targetLanNode?.name || `Creality 3D Printer (${c.remoteIp})`
+          ? targetLanNode?.name || `LAN Device (${c.remoteIp})`
           : `${info.hostHint} (${info.asn})`,
         targetIp: c.remoteIp,
         targetPort: c.remotePort,
-        viaGatewayIp: isLocalLan ? undefined : `${gatewayIp} → ${publicWanIp}`,
+        viaGatewayIp: isLocalLan
+          ? undefined
+          : `${outerGatewayIp} → ${publicWanIp}`,
         category: info.category,
         downMbps: perConnDown,
         upMbps: perConnUp,
@@ -1323,57 +1370,35 @@ export async function discoverAndSampleNetwork(
           4,
           Math.round(totalSessionMb / Math.max(8, liveConns.length * 3))
         ),
-        latencyMs: isLocalLan ? 3.4 : routeHops.ispRttMs,
+        latencyMs: isLocalLan
+          ? targetLanNode?.latencyMs || 2.5
+          : routeHops.ispRttMs,
         status: 'active',
       });
     });
-  } else {
-    // Fallback streams for unit test environment
-    streams.push(
-      {
-        id: 'stream-fallback-creality',
-        direction: 'node_to_node',
-        protocol: 'TCP :443',
-        sourceNodeId: 'node-client-hub',
-        sourceName: `Hub (${hostName})`,
-        sourceIp: hostIp,
-        sourcePort: 61388,
-        sourceMac: '70:a8:d3:8a:7c:62',
-        processName: 'CrealityPrint.exe (PID 17852)',
-        targetNodeId: 'node-client-creality',
-        targetName: 'Creality 3D Printer (.61)',
-        targetIp: `${subnetPrefix}.61`,
-        targetPort: 443,
-        category: 'LAN Device Control',
-        downMbps: 0.2,
-        upMbps: 0.2,
-        sessionMb: 48,
-        latencyMs: 3.4,
-        status: 'active',
-      },
-      {
-        id: 'stream-fallback-wan-1',
-        direction: 'outbound_wan',
-        protocol: 'TCP :443',
-        sourceNodeId: 'node-client-hub',
-        sourceName: `Hub (${hostName})`,
-        sourceIp: hostIp,
-        sourcePort: 54120,
-        sourceMac: '70:a8:d3:8a:7c:62',
-        processName: 'pmservice.exe (PID 5648)',
-        targetNodeId: 'node-gateway',
-        targetName: 'googleapis.com (AS15169)',
-        targetIp: '142.250.73.138',
-        targetPort: 443,
-        viaGatewayIp: `${gatewayIp} → ${publicWanIp}`,
-        category: 'Cloud & Backup',
-        downMbps: 1.2,
-        upMbps: 0.3,
-        sessionMb: 210,
-        latencyMs: 11.5,
-        status: 'active',
-      }
-    );
+  } else if (streams.length === 0) {
+    streams.push({
+      id: 'stream-fallback-wan-1',
+      direction: 'outbound_wan',
+      protocol: 'TCP :443',
+      sourceNodeId: 'node-client-hub',
+      sourceName: `Hub (${hostName})`,
+      sourceIp: hostIp,
+      sourcePort: 54120,
+      sourceMac: hostMac,
+      processName: 'HTTPS Client',
+      targetNodeId: 'node-gateway',
+      targetName: `WAN Upstream (${ispIp})`,
+      targetIp: ispIp,
+      targetPort: 443,
+      viaGatewayIp: `${outerGatewayIp} → ${publicWanIp}`,
+      category: 'Web & API',
+      downMbps: 1.2,
+      upMbps: 0.3,
+      sessionMb: 120,
+      latencyMs: routeHops.ispRttMs,
+      status: 'active',
+    });
   }
 
   return {

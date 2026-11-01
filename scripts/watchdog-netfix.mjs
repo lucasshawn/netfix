@@ -27,7 +27,6 @@ try {
 function log(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
   try {
-    // Rotate log if > 512 KB
     if (fs.existsSync(logFile) && fs.statSync(logFile).size > 512 * 1024) {
       fs.writeFileSync(logFile, line, 'utf8');
     } else {
@@ -45,20 +44,42 @@ process.on('unhandledRejection', (reason) => {
   log(`Unhandled rejection (recovered): ${reason}`);
 });
 
+function isVirtualBridgeIp(ip) {
+  if (
+    ip.startsWith('127.') ||
+    ip.startsWith('169.254.') ||
+    ip.startsWith('10.88.')
+  ) {
+    return true;
+  }
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1]);
+    if (second >= 17 && second <= 31) return true;
+  }
+  return false;
+}
+
 function getPrimaryLanIpv4() {
   const interfaces = os.networkInterfaces();
+  const candidates = [];
   for (const name of Object.keys(interfaces)) {
+    if (/wsl|vethernet|docker|podman|loopback|bluetooth/i.test(name)) continue;
     for (const iface of interfaces[name] || []) {
       if (
         iface.family === 'IPv4' &&
         !iface.internal &&
-        iface.address.startsWith('192.168.')
+        !isVirtualBridgeIp(iface.address)
       ) {
-        return iface.address;
+        candidates.push(iface.address);
       }
     }
   }
-  return '192.168.68.73';
+  return (
+    candidates.find((ip) => ip.startsWith('192.168.')) ||
+    candidates.find((ip) => ip.startsWith('10.')) ||
+    candidates[0] ||
+    '127.0.0.1'
+  );
 }
 
 function checkHttpOk(url, timeoutMs = 4500) {
@@ -140,14 +161,12 @@ async function runHealthTick() {
   }
 }
 
-// Acquire single-instance lock on 127.0.0.1:3099
 const lockServer = net.createServer((sock) => {
   sock.end('netfix-watchdog-alive\n');
 });
 
 lockServer.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
-    // Another watchdog instance is already running
     process.exit(0);
   }
 });

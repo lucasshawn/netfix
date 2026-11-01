@@ -120,6 +120,13 @@ export function InspectorSidebar({
   };
 
   const activeIssues = snapshot.issues.filter((i) => !i.resolved);
+  const gatewayNode = snapshot.nodes.find((n) => n.layer === 'gateway');
+  const gatewayIp = gatewayNode?.ip || selectedNode.ip;
+  const gatewayName = gatewayNode?.name.split(' • ')[0] || 'WAN Gateway';
+  const publicWanIp = String(
+    gatewayNode?.metadata?.publicWanIp || gatewayIp
+  );
+
   const maxTraffic = Math.max(
     250,
     ...snapshot.trafficHistory.map((t) => t.downloadMbps)
@@ -142,9 +149,9 @@ export function InspectorSidebar({
             <span>1. Gateway Bottleneck &amp; Suggested Fixes</span>
             <InfoTooltip
               title="What is a Gateway Bottleneck?"
-              explanation="Your Gateway (192.168.68.1) is the single doorway connecting all your home devices to the Internet. When one device downloads a huge file (like a game update) and fills that doorway near 100%, other devices trying to do quick tasks (like Zoom calls, gaming, or loading a web page) get stuck waiting in line. This Stress % (0–100%) tells you how backed-up that doorway is right now."
+              explanation={`Your Gateway (${gatewayIp}) is the single doorway connecting all your local devices to the Internet. When one device downloads a huge file and fills that doorway near 100%, other devices trying to do quick tasks (like video calls, gaming, or loading a web page) get stuck waiting in line. This Stress % (0–100%) tells you how backed-up that doorway is right now.`}
               source="Calculated every 3 seconds from: 45% Internet Pipe Usage (WAN Load) + 40% Extra Waiting-Line Lag (Bufferbloat) + 15% Dropped Packets & Connection Table Usage."
-              action="Under 50% is healthy. If Stress stays above 70%, turn on QoS (Quality of Service / Smart Traffic Prioritization) in your TP-Link Deco app (More → QoS) or click the Fix button below so video calls and browsing automatically skip to the front of the line."
+              action="Under 50% is healthy. If Stress stays above 70%, turn on QoS (Quality of Service / Smart Traffic Prioritization) on your router or click the Fix button below so video calls and browsing automatically skip to the front of the line."
               align="right"
             />
           </span>
@@ -181,7 +188,7 @@ export function InspectorSidebar({
               <InfoTooltip
                 title="Internet Speed Used (WAN Load %)"
                 explanation="Shows what percentage of your total internet plan speed is currently being used. When this hits 90–100%, your internet pipe is completely full."
-                source={`Current download (${snapshot.gateway.wanDownMbps} Mbps) divided by estimated link capacity (${snapshot.gateway.wanCapacityMbps} Mbps), polled via UPnP IGD on 192.168.68.1:1900.`}
+                source={`Current download (${snapshot.gateway.wanDownMbps} Mbps) divided by estimated link capacity (${snapshot.gateway.wanCapacityMbps} Mbps), polled via UPnP IGD on ${gatewayIp}.`}
                 action="If this is near 100%, check Card #2 below to see which device or download service is using up your bandwidth."
                 align="left"
               />
@@ -197,7 +204,7 @@ export function InspectorSidebar({
                 title="What is Bufferbloat & Queue Saturation?"
                 explanation="Imagine a 1-lane highway tollbooth: when someone downloads a giant file, thousands of huge data packets line up in your router's memory buffer ('Queue Saturation'). Tiny, urgent packets—like your voice on a video call or a mouse click in a game—get trapped waiting behind that long line. That extra waiting time is called 'Bufferbloat'."
                 source={`We compare your normal idle ping (${snapshot.gateway.baselineLatencyMs} ms) against your current ping under load (${snapshot.gateway.currentLatencyMs} ms). The difference (+${snapshot.gateway.bufferbloatDeltaMs} ms) is the extra lag caused by the waiting line.`}
-                action="To fix Bufferbloat permanently: enable QoS / Smart Queue Management on your router (in the TP-Link Deco app: tap More → QoS → set your total bandwidth slightly below your max ISP speed). This gives urgent packets a fast-pass lane."
+                action="To fix Bufferbloat permanently: enable QoS / Smart Queue Management (SQM) on your router and set your total bandwidth slightly below your max ISP speed. This gives urgent packets a fast-pass lane."
                 align="center"
               />
             </div>
@@ -210,7 +217,7 @@ export function InspectorSidebar({
               <span>Active Links</span>
               <InfoTooltip
                 title="Router Connection Table (NAT Usage %)"
-                explanation="Your home only has 1 public IP address from your ISP (50.35.70.90), shared by all your devices. Your router keeps a giant checklist (called a NAT Table) to remember which phone or PC asked for which website. If thousands of connections open at once (like BitTorrent or a stuck app) and fill this table near 100%, new web pages fail to open."
+                explanation={`Your network shares your public WAN IP address (${publicWanIp}) across all local devices. Your router keeps a checklist (called a NAT Table) to track which local device requested which remote connection. If thousands of connections open at once and fill this table near 100%, new connections fail to open.`}
                 source="Estimated from active gateway session load (or read directly from /proc/net/nf_conntrack & SNMP when router SSH/SNMP credentials are saved)."
                 action="Below 80% is normal. If it nears 100%, close heavy peer-to-peer apps or reboot the gateway."
                 align="right"
@@ -270,11 +277,11 @@ export function InspectorSidebar({
                       title="What Does This Fix Button Do?"
                       explanation={
                         issue.id === 'issue-gateway-bufferbloat'
-                          ? "What is 'Smart Traffic Prioritization (QoS / CAKE SQM)'? Normally, routers process data 'first-come, first-served'—so a 50 GB game download hogs the whole line. Smart Queue Management (SQM / CAKE) automatically creates separate fair lanes for each device and lets small voice/gaming packets go first. If your router has SSH/API credentials configured, clicking this applies the traffic shaper rule; on a TP-Link Deco X60, you can also enable this in the Deco phone app under More → QoS."
+                          ? "What is 'Smart Traffic Prioritization (QoS / CAKE SQM)'? Normally, routers process data 'first-come, first-served'—so a large file download hogs the whole line. Smart Queue Management (SQM / CAKE) automatically creates separate fair lanes for each device and lets small voice/gaming packets go first."
                           : 'Configures the upstream gateway to pass your public IP directly to your main router (Bridge / Passthrough Mode) so two routers are not fighting over your network.'
                       }
                       source={`Command preview: ${issue.autoFixCommandPreview || 'Router QoS API call'}`}
-                      action="Click the button to apply (or mark resolved once you toggle QoS in your Deco app)."
+                      action="Click the button to apply (or mark resolved once you toggle QoS in your router admin panel)."
                       align="right"
                     />
                   </div>
@@ -298,8 +305,8 @@ export function InspectorSidebar({
             <span>2. Traffic Trends &amp; Where Data Is Going</span>
             <InfoTooltip
               title="Where Is Your Internet Data Going?"
-              explanation="This panel shows your home's download (↓) and upload (↑) speed over the last 60 seconds, broken down by which online services (like Steam game downloads, Netflix streaming, or cloud backups) and which home devices are using the most internet."
-              source="Total WAN counters are polled from your TP-Link Deco X60 UPnP IGD service (192.168.68.1:1900). Service names and ASNs (the ID numbers of major internet companies like Valve AS32590 or Netflix AS2906) are matched from active traffic flows."
+              explanation="This panel shows your network's download (↓) and upload (↑) speed over the last 60 seconds, broken down by which online services and which local devices are using the most bandwidth."
+              source={`Total WAN counters are polled from ${gatewayName} (${gatewayIp}) via UPnP IGD and host socket telemetry. Remote hostnames and services are resolved dynamically from active flows.`}
               action="When your internet feels slow, look at the #1 bar below to see which device and service is using the largest share (%) of your speed."
               align="right"
             />
@@ -345,8 +352,8 @@ export function InspectorSidebar({
               <span>All Network Streams (Click Any to Expand)</span>
               <InfoTooltip
                 title="All Network Streams (Node ↔ Node & Outbound WAN)"
-                explanation="Shows every active connection across your home network: internal Node ↔ Node links (Deco Mesh 5 GHz backhaul, SonosNet 2412 MHz audio matrix, and Creality 3D Printer LAN control) as well as every Outbound WAN socket going out through your Main Deco Gateway (192.168.68.1)."
-                source="Live TCP socket table (Get-NetTCPConnection + Process ID), Sonos UPnP ZoneGroupTopology, Deco Mesh backhaul probes, and UPnP IGD WAN byte counters."
+                explanation={`Shows every active connection discovered across your network: internal Node ↔ Node links between discovered LAN devices as well as every Outbound WAN socket routing through ${gatewayName} (${gatewayIp}).`}
+                source="Live TCP socket table (Get-NetTCPConnection + Process ID), active LAN service probes, and UPnP IGD WAN byte counters."
                 action="Use the filter tabs below to switch between All Streams, Node ↔ Node (Local LAN), Outbound via Gateway, or Top Grouped Services."
                 align="right"
               />
@@ -589,7 +596,7 @@ export function InspectorSidebar({
                                       <span>
                                         {isLan
                                           ? `Target (${stream.targetIp})`
-                                          : 'Gateway (.1)'}
+                                          : `Gateway (${gatewayIp})`}
                                       </span>
                                       <ExternalLink className="w-2.5 h-2.5" />
                                     </button>
@@ -656,7 +663,7 @@ export function InspectorSidebar({
                                   {dest.topClientName}
                                 </div>
                                 <div className="font-mono text-[10px] text-sky-300">
-                                  IP: {dest.sourceClientIp || '192.168.68.x'}
+                                  IP: {dest.sourceClientIp || selectedNode.ip}
                                 </div>
                               </div>
 
@@ -801,10 +808,10 @@ export function InspectorSidebar({
                 <span>Connection Method</span>
                 <InfoTooltip
                   title="Which Connection Method Should I Pick?"
-                  explanation="• UPnP IGD (No Password Needed): Built into most home routers (including your TP-Link Deco X60) to report internet status automatically.
-• SNMP (Simple Network Management Protocol): A read-only 'health speedometer' built into business/prosumer routers, switches, and NAS boxes. Usually uses a 'community' password like 'public'.
-• SSH (Secure Shell): Direct command-line login used by OpenWrt, AsusWRT-Merlin, Ubiquiti, and Linux routers to read live connection tables and apply QoS fixes.
-• HTTP / Web API: Connects to a router's local web status page (like http://192.168.68.1)."
+                  explanation={`• UPnP IGD (No Password Needed): Built into most routers to report internet status automatically.
+• SNMP (Simple Network Management Protocol): A read-only health sensor protocol built into routers, switches, and NAS boxes.
+• SSH (Secure Shell): Direct command-line login used by OpenWrt, AsusWRT, Ubiquiti, and Linux routers to read live connection tables and apply QoS fixes.
+• HTTP / Web API: Connects to a device's local web status page (http://${selectedNode.ip}).`}
                   align="left"
                 />
               </label>

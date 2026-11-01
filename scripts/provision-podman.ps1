@@ -26,16 +26,16 @@ if ($machineList -and $machineList[0].Running -ne $true) {
 $lanIps = Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
     $_.IPAddress -notlike "127.*" -and
     $_.IPAddress -notlike "169.254.*" -and
-    $_.IPAddress -notlike "172.24.*" -and
-    $_.IPAddress -notlike "172.27.*" -and
+    $_.IPAddress -notlike "10.88.*" -and
+    $_.IPAddress -notlike "172.2*" -and
     $_.InterfaceAlias -notlike "*Loopback*" -and
     $_.InterfaceAlias -notlike "*WSL*" -and
     $_.InterfaceAlias -notlike "*vEthernet*"
 } | Select-Object -ExpandProperty IPAddress
-$hostIp = if ($lanIps) { ($lanIps | Select-Object -First 1) } else { "192.168.68.73" }
+$hostIp = if ($lanIps) { ($lanIps | Select-Object -First 1) } else { "127.0.0.1" }
 $arpRaw = (arp -a | Out-String)
 
-Write-Host "==> Detected Host IP: $hostIp (Gateway & Deco Mesh will be auto-discovered by container)" -ForegroundColor Cyan
+Write-Host "==> Detected Host IP: $hostIp (Gateway & LAN topology will be auto-discovered by container)" -ForegroundColor Cyan
 
 Write-Host "==> Building localhost/netfix:latest container image..." -ForegroundColor Cyan
 podman build -t localhost/netfix:latest -f Containerfile .
@@ -151,6 +151,4 @@ foreach ($ip in $lanIps) {
     Write-Host "   - Direct LAN IP URL:          http://${ip}:$Port"
 }
 Write-Host "   - Always-Up Supervision:      Active (15s Node Watchdog + 5m Task Scheduler + Startup VBS + Run Key)"
-Write-Host "   - Gateway Auto-Discovery:     Active via Traceroute + UPnP IGD (192.168.68.1 Main Deco Unit)"
-
-
+Write-Host "   - Gateway Auto-Discovery:     Active via OS Route Table + Traceroute + UPnP IGD + Active LAN Scanner"

@@ -12,11 +12,17 @@ if (-not (Test-Path $logDir)) {
 $logFile = Join-Path $logDir "startup.log"
 "=== Netfix Auto-Start / Self-Heal $(Get-Date -Format o) ===" | Out-File -FilePath $logFile -Encoding utf8
 
-# 1. Wait up to 30s for LAN IPv4 address to come online after reboot
-$hostIp = "192.168.68.73"
+# 1. Wait up to 30s for any physical LAN IPv4 address to come online after reboot
+$hostIp = "127.0.0.1"
 for ($w = 0; $w -lt 15; $w++) {
     $lanIps = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
-        $_.IPAddress -like "192.168.*"
+        $_.IPAddress -notlike "127.*" -and
+        $_.IPAddress -notlike "169.254.*" -and
+        $_.IPAddress -notlike "10.88.*" -and
+        $_.IPAddress -notlike "172.2*" -and
+        $_.InterfaceAlias -notlike "*Loopback*" -and
+        $_.InterfaceAlias -notlike "*WSL*" -and
+        $_.InterfaceAlias -notlike "*vEthernet*"
     } | Select-Object -ExpandProperty IPAddress
     if ($lanIps) {
         $hostIp = ($lanIps | Select-Object -First 1)

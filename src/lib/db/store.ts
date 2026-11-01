@@ -51,7 +51,32 @@ export class NetfixStore {
         id TEXT PRIMARY KEY,
         payload TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS oui_cache (
+        prefix TEXT PRIMARY KEY,
+        vendor TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
+  }
+
+  getCachedVendor(prefix: string): string | undefined {
+    const key = prefix.slice(0, 8).toLowerCase();
+    const row = this.db
+      .prepare('SELECT vendor FROM oui_cache WHERE prefix = ?')
+      .get(key) as { vendor: string } | undefined;
+    return row?.vendor;
+  }
+
+  setCachedVendor(prefix: string, vendor: string): void {
+    const key = prefix.slice(0, 8).toLowerCase();
+    this.db
+      .prepare(
+        `INSERT INTO oui_cache (prefix, vendor, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(prefix) DO UPDATE SET vendor = excluded.vendor, updated_at = excluded.updated_at`
+      )
+      .run(key, vendor, Date.now());
   }
 
   upsertNode(node: NetworkNode): void {
@@ -78,6 +103,26 @@ export class NetfixStore {
          ON CONFLICT(id) DO UPDATE SET payload = excluded.payload`
       )
       .run(merged.id, JSON.stringify(merged), merged.id);
+  }
+
+  syncActiveNodes(activeNodes: NetworkNode[]): NetworkNode[] {
+    const activeIds = new Set(activeNodes.map((n) => n.id));
+    const tx = this.db.transaction((items: NetworkNode[]) => {
+      for (const node of items) {
+        this.upsertNode(node);
+      }
+      const existingRows = this.db
+        .prepare('SELECT id, encrypted_creds FROM nodes')
+        .all() as { id: string; encrypted_creds: string | null }[];
+      const delStmt = this.db.prepare('DELETE FROM nodes WHERE id = ?');
+      for (const row of existingRows) {
+        if (!activeIds.has(row.id) && !row.encrypted_creds) {
+          delStmt.run(row.id);
+        }
+      }
+    });
+    tx(activeNodes);
+    return this.getNodes().filter((n) => activeIds.has(n.id));
   }
 
   getNodes(): NetworkNode[] {

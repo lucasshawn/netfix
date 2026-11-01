@@ -33,7 +33,7 @@ export class CollectorService {
     return this.store;
   }
 
-  async collectTick(): Promise<DashboardSnapshot> {
+  async collectTick(forceScan = false): Promise<DashboardSnapshot> {
     this.tickCount += 1;
 
     // Seed initial historical curve on first tick
@@ -42,14 +42,20 @@ export class CollectorService {
       for (let i = 15; i >= 1; i--) {
         const w = Math.sin(i * 0.5);
         const dl = Math.max(0.5, Math.round((3.2 + w * 1.4) * 10) / 10);
-        const ul = Math.max(0.2, Math.round((1.1 + Math.cos(i * 0.4) * 0.5) * 10) / 10);
+        const ul = Math.max(
+          0.2,
+          Math.round((1.1 + Math.cos(i * 0.4) * 0.5) * 10) / 10
+        );
         const lat = Math.round((4.5 + Math.abs(w) * 1.2) * 10) / 10;
         this.store.insertTrafficSample({
           timestamp: now - i * 3000,
           downloadMbps: dl,
           uploadMbps: ul,
           gatewayLatencyMs: lat,
-          bottleneckScore: Math.max(5, Math.min(100, Math.round(dl * 2 + lat))),
+          bottleneckScore: Math.max(
+            5,
+            Math.min(100, Math.round(dl * 2 + lat))
+          ),
         });
       }
     }
@@ -61,7 +67,14 @@ export class CollectorService {
       streams,
       doubleNat,
       baselineLatencyMs,
-    } = await discoverAndSampleNetwork(this.store, this.tickCount);
+    } = await discoverAndSampleNetwork(this.store, this.tickCount, forceScan);
+
+    const activeNodeIds = new Set(nodes.map((n) => n.id));
+    for (const key of this.nodeHistory.keys()) {
+      if (!activeNodeIds.has(key)) {
+        this.nodeHistory.delete(key);
+      }
+    }
 
     // Update rolling per-node stream throughput history (last 16 samples)
     for (let idx = 0; idx < nodes.length; idx++) {
@@ -75,7 +88,9 @@ export class CollectorService {
         const baseRx = Math.max(0.1, node.rxMbps);
         const baseTx = Math.max(0.05, node.txMbps);
         for (let i = 14; i >= 1; i--) {
-          const wave = Math.sin(i * 0.65 + phase) * 0.28 + Math.cos(i * 0.35 + phase) * 0.14;
+          const wave =
+            Math.sin(i * 0.65 + phase) * 0.28 +
+            Math.cos(i * 0.35 + phase) * 0.14;
           const rxSample = Math.max(
             0.05,
             Math.round(baseRx * (1 + wave) * 100) / 100
@@ -168,7 +183,8 @@ export class CollectorService {
         label: `${n.rxMbps} Mbps • ${n.latencyMs}ms`,
       }));
 
-    const hostIp = getLocalHostIp();
+    const hubNode = nodes.find((n) => n.id === 'node-client-hub');
+    const hostIp = hubNode?.ip || getLocalHostIp();
     const port = process.env.PORT || '3000';
 
     this.lastSnapshot = {

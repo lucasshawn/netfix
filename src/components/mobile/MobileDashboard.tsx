@@ -60,6 +60,8 @@ export function MobileDashboard({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const activeIssues = snapshot.issues.filter((i) => !i.resolved);
+  const gatewayNode = snapshot.nodes.find((n) => n.layer === 'gateway');
+  const gatewayIp = gatewayNode?.ip || selectedNode.ip;
 
   return (
     <div className="lg:hidden flex flex-col min-h-screen pb-20 bg-slate-950 text-slate-100">
@@ -90,8 +92,8 @@ export function MobileDashboard({
               <span>Gateway Stress: {snapshot.gateway.score}%</span>
               <InfoTooltip
                 title="Gateway Bottleneck & Stress Score"
-                explanation="Every device in your home funnels through your main Gateway/Router to reach the internet. This 0–100% score measures how overloaded that choke point is right now."
-                source="Calculated live from WAN bandwidth counters on 192.168.68.1 (UPnP TotalBytesReceived/Sent) and ICMP ping response times (Bufferbloat)."
+                explanation="Every device on your network funnels through your main Gateway/Router to reach the internet. This 0–100% score measures how overloaded that choke point is right now."
+                source={`Calculated live from WAN bandwidth counters on ${gatewayIp} (UPnP TotalBytesReceived/Sent) and ICMP ping response times (Bufferbloat).`}
                 action="Tap 'Fixes' on the right to see recommendations or turn on Smart Traffic Prioritization (QoS)."
               />
             </div>
@@ -121,9 +123,6 @@ export function MobileDashboard({
         {activeTab === 'map' &&
           (() => {
             const ispNode = snapshot.nodes.find((n) => n.layer === 'isp');
-            const gatewayNode = snapshot.nodes.find(
-              (n) => n.layer === 'gateway'
-            );
             const routerNode = snapshot.nodes.find((n) => n.layer === 'router');
             const branchNodes = snapshot.nodes.filter(
               (n) => n.layer === 'mesh' || n.layer === 'switch'
@@ -181,11 +180,11 @@ export function MobileDashboard({
             return (
               <div className="space-y-2">
                 <div className="text-xs uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1.5">
-                  <span>Network Hierarchy Tree (Tap Any Node to Inspect)</span>
+                  <span>Discovered Hierarchy (Tap Any Node to Inspect)</span>
                   <InfoTooltip
                     title="Network Hierarchy Tree"
-                    explanation="Shows the exact parent → child hierarchy of your network: Level 1 (ISP) → Levels 2 & 3 (Main Deco X60 Gateway & Router at 192.168.68.1) → Level 4 Distribution Branches (5 GHz Wi-Fi Mesh vs. SonosNet 2412 MHz / Wired Switch) → Level 5 Connected Clients indented underneath their parent branch."
-                    source="Discovered live via Traceroute, UPnP IGD on 192.168.68.1, Sonos ZoneGroupTopology on 192.168.68.59, and ARP MAC tables."
+                    explanation={`Built dynamically from live network discovery: Level 1 (ISP) → Levels 2 & 3 (${gatewayNode?.name.split(' • ')[0] || 'Gateway & Router'} at ${gatewayIp}) → any discovered switches/mesh APs → ${clientNodes.length} Connected Clients.`}
+                    source={`Discovered live via OS route table, Traceroute, UPnP IGD on ${gatewayIp}, SSDP/TCP service probes, and ARP MAC tables.`}
                   />
                 </div>
 
@@ -197,78 +196,89 @@ export function MobileDashboard({
                   </div>
                 )}
 
-                {/* Level 2 & 3: Main Deco X60 */}
+                {/* Level 2 & 3: Gateway & Router */}
                 <div className="bg-slate-950/90 border border-sky-500/30 rounded-xl p-2.5 space-y-1.5">
                   <div className="text-[10px] uppercase tracking-wider text-sky-400 font-bold">
-                    Levels 2 &amp; 3 • Main TP-Link Deco X60 (192.168.68.1)
+                    Levels 2 &amp; 3 • {gatewayNode?.name.split(' • ')[0] || 'Main Gateway'} ({gatewayIp})
                   </div>
                   {gatewayNode && renderMobileNode(gatewayNode, 'L2 GATEWAY')}
                   {routerNode && renderMobileNode(routerNode, 'L3 ROUTER')}
                 </div>
 
-                {/* Level 4 & 5: Indented Sub-Tree Branches */}
-                <div className="pl-3 relative space-y-3 pt-1">
-                  <div className="absolute left-3 top-0 bottom-4 w-0.5 bg-sky-500/40" />
+                {/* Downstream Infrastructure & Clients */}
+                {branchNodes.length > 0 ? (
+                  <div className="pl-3 relative space-y-3 pt-1">
+                    <div className="absolute left-3 top-0 bottom-4 w-0.5 bg-sky-500/40" />
 
-                  {branchNodes.map((branch) => {
-                    const isMesh = branch.layer === 'mesh';
-                    const children = clientNodes.filter(
-                      (c) => c.parentId === branch.id
-                    );
-                    return (
-                      <div key={branch.id} className="relative pl-4">
-                        <div className="absolute left-0 top-5 w-4 h-0.5 bg-sky-500/40" />
-                        <div
-                          className={`rounded-xl border p-2.5 ${
-                            isMesh
-                              ? 'bg-purple-950/15 border-purple-500/30'
-                              : 'bg-indigo-950/15 border-indigo-500/30'
-                          }`}
-                        >
+                    {branchNodes.map((branch) => {
+                      const isMesh = branch.layer === 'mesh';
+                      const children = clientNodes.filter(
+                        (c) => c.parentId === branch.id
+                      );
+                      return (
+                        <div key={branch.id} className="relative pl-4">
+                          <div className="absolute left-0 top-5 w-4 h-0.5 bg-sky-500/40" />
                           <div
-                            className={`text-[10px] font-bold uppercase tracking-wider mb-1.5 ${
-                              isMesh ? 'text-purple-300' : 'text-indigo-300'
+                            className={`rounded-xl border p-2.5 ${
+                              isMesh
+                                ? 'bg-purple-950/15 border-purple-500/30'
+                                : 'bg-indigo-950/15 border-indigo-500/30'
                             }`}
                           >
-                            {isMesh
-                              ? `Branch A • 5 GHz Wi-Fi Mesh (${children.length} Clients)`
-                              : `Branch B • SonosNet 2412 MHz & Wired (${children.length} Clients)`}
-                          </div>
-                          {renderMobileNode(
-                            branch,
-                            isMesh ? 'L4 MESH' : 'L4 SWITCH'
-                          )}
-
-                          {/* Level 5 Indented Child Clients */}
-                          <div className="mt-2 pl-3 relative space-y-1.5">
                             <div
-                              className={`absolute left-3 top-0 bottom-3 w-0.5 ${
-                                isMesh
-                                  ? 'bg-purple-500/40'
-                                  : 'bg-indigo-500/40'
+                              className={`text-[10px] font-bold uppercase tracking-wider mb-1.5 ${
+                                isMesh ? 'text-purple-300' : 'text-indigo-300'
                               }`}
-                            />
-                            {children.map((client) => (
-                              <div key={client.id} className="relative pl-3.5">
-                                <div
-                                  className={`absolute left-0 top-1/2 w-3.5 h-0.5 ${
-                                    isMesh
-                                      ? 'bg-purple-500/40'
-                                      : 'bg-indigo-500/40'
-                                  }`}
-                                />
-                                {renderMobileNode(
-                                  client,
-                                  isMesh ? 'Wi-Fi' : 'Sonos/LAN'
-                                )}
-                              </div>
-                            ))}
+                            >
+                              {branch.name} ({children.length} Clients)
+                            </div>
+                            {renderMobileNode(
+                              branch,
+                              isMesh ? 'L4 MESH' : 'L4 SWITCH'
+                            )}
+
+                            <div className="mt-2 pl-3 relative space-y-1.5">
+                              <div
+                                className={`absolute left-3 top-0 bottom-3 w-0.5 ${
+                                  isMesh
+                                    ? 'bg-purple-500/40'
+                                    : 'bg-indigo-500/40'
+                                }`}
+                              />
+                              {children.map((client) => (
+                                <div key={client.id} className="relative pl-3.5">
+                                  <div
+                                    className={`absolute left-0 top-1/2 w-3.5 h-0.5 ${
+                                      isMesh
+                                        ? 'bg-purple-500/40'
+                                        : 'bg-indigo-500/40'
+                                    }`}
+                                  />
+                                  {renderMobileNode(client, 'CLIENT')}
+                                </div>
+                              ))}
+                            </div>
                           </div>
                         </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="pl-3 relative space-y-1.5 pt-1">
+                    <div className="absolute left-3 top-0 bottom-3 w-0.5 bg-sky-500/40" />
+                    {clientNodes.map((client) => (
+                      <div key={client.id} className="relative pl-3.5">
+                        <div className="absolute left-0 top-1/2 w-3.5 h-0.5 bg-sky-500/40" />
+                        {renderMobileNode(
+                          client,
+                          client.metadata?.category === 'iot_camera'
+                            ? 'IOT'
+                            : 'CLIENT'
+                        )}
                       </div>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -280,8 +290,8 @@ export function MobileDashboard({
                 <span>All Network Streams (Tap Stream for Details)</span>
                 <InfoTooltip
                   title="All Network Streams"
-                  explanation="View every active stream across your network: local Node ↔ Node connections (Deco Mesh backhaul, SonosNet 2412 MHz, Creality 3D Printer) and Outbound WAN streams going through 192.168.68.1."
-                  source="Derived from live host TCP sockets (Get-NetTCPConnection), Sonos ZoneGroupTopology, and UPnP IGD counters on 192.168.68.1."
+                  explanation={`View every active stream discovered across your network: local Node ↔ Node connections and Outbound WAN streams routing through ${gatewayIp}.`}
+                  source={`Derived from live host TCP sockets (Get-NetTCPConnection), active LAN service probes, and UPnP IGD counters on ${gatewayIp}.`}
                 />
               </div>
 
@@ -513,7 +523,7 @@ export function MobileDashboard({
                                         <span>
                                           {isLan
                                             ? `Target (${stream.targetIp})`
-                                            : 'Gateway (.1)'}
+                                            : `Gateway (${gatewayIp})`}
                                         </span>
                                         <ExternalLink className="w-3 h-3" />
                                       </button>
@@ -579,7 +589,7 @@ export function MobileDashboard({
                 <span>Top Local Client Talkers (Tap to Inspect)</span>
                 <InfoTooltip
                   title="Top Local Client Talkers"
-                  explanation="Shows which devices inside your home (192.168.68.x) are currently using the most internet bandwidth. Tap any device to view its active stream details or jump to its device settings."
+                  explanation="Shows which discovered devices on your local subnet are currently using the most bandwidth. Tap any device to view its active stream details or jump to its device settings."
                   source="Discovered from your local ARP table and per-device traffic telemetry."
                 />
               </div>
