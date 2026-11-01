@@ -311,7 +311,10 @@ function buildMdnsResponse(txId, hostname, ipv4) {
   rrA.writeUInt32BE(120, 4);
   rrA.writeUInt16BE(4, 8);
 
-  const nsecBitmap = Buffer.from([0x00, 0x04, 0x40, 0x00, 0x00, 0x00]);
+  // Cover RR types 0..71 (asserting only A=1 exists; AAAA=28 and HTTPS=65 do not exist)
+  const nsecBitmap = Buffer.from([
+    0x00, 0x09, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]);
   const nsecRdata = Buffer.concat([nameBuf, nsecBitmap]);
   const rrNsec = Buffer.alloc(10);
   rrNsec.writeUInt16BE(47, 0);
@@ -380,22 +383,24 @@ function handleMdnsMessage(socket, msg, rinfo) {
 
     const qdCount = msg.readUInt16BE(4);
     let offset = 12;
+    const matchedNames = new Set();
 
     for (let i = 0; i < qdCount; i++) {
       const { name, nextOffset } = decodeDnsName(msg, offset);
       offset = nextOffset;
       if (offset + 4 > msg.length) break;
-      const qtype = msg.readUInt16BE(offset);
       offset += 4;
 
-      if (
-        HOSTNAMES.has(name) &&
-        (qtype === 1 || qtype === 28 || qtype === 255)
-      ) {
-        const pkt = buildMdnsResponse(txId, name, primaryLanIp);
-        socket.send(pkt, 0, pkt.length, rinfo.port, rinfo.address);
-        socket.send(pkt, 0, pkt.length, MDNS_PORT, MDNS_GROUP);
+      if (HOSTNAMES.has(name)) {
+        matchedNames.add(name);
       }
+    }
+
+    for (const name of matchedNames) {
+      const unicastPkt = buildMdnsResponse(txId, name, primaryLanIp);
+      const multicastPkt = buildMdnsResponse(0, name, primaryLanIp);
+      socket.send(unicastPkt, 0, unicastPkt.length, rinfo.port, rinfo.address);
+      socket.send(multicastPkt, 0, multicastPkt.length, MDNS_PORT, MDNS_GROUP);
     }
   } catch {
     // Ignore malformed packets
@@ -407,26 +412,34 @@ function startMdnsSocket(bindAddress) {
   sock.on('error', () => {});
   sock.on('message', (msg, rinfo) => handleMdnsMessage(sock, msg, rinfo));
   sock.bind(MDNS_PORT, bindAddress, () => {
-    try {
-      sock.addMembership(MDNS_GROUP, primaryLanIp);
-      sock.setMulticastInterface(primaryLanIp);
-      sock.setMulticastTTL(255);
-      sock.setMulticastLoopback(true);
-      console.log(
-        `mDNS responder [${bindAddress}:${MDNS_PORT}] advertising [netfix.local, hub.local] -> ${primaryLanIp}`
-      );
-      if (bindAddress === primaryLanIp) {
-        const announce = () => {
-          for (const host of ['netfix.local', 'hub.local']) {
-            const pkt = buildMdnsResponse(0, host, primaryLanIp);
-            sock.send(pkt, 0, pkt.length, MDNS_PORT, MDNS_GROUP);
-          }
-        };
-        announce();
-        setInterval(announce, 15_000);
+    const refreshMembership = () => {
+      try {
+        sock.addMembership(MDNS_GROUP, primaryLanIp);
+      } catch {
+        // Already a member on this interface
       }
-    } catch (err) {
-      console.error(`mDNS setup warning (${bindAddress}):`, err.message);
+      try {
+        sock.setMulticastInterface(primaryLanIp);
+        sock.setMulticastTTL(255);
+        sock.setMulticastLoopback(true);
+      } catch {
+        // Ignore
+      }
+    };
+    refreshMembership();
+    console.log(
+      `mDNS responder [${bindAddress}:${MDNS_PORT}] advertising [netfix.local, hub.local] -> ${primaryLanIp}`
+    );
+    if (bindAddress === primaryLanIp) {
+      const announce = () => {
+        refreshMembership();
+        for (const host of ['netfix.local', 'hub.local']) {
+          const pkt = buildMdnsResponse(0, host, primaryLanIp);
+          sock.send(pkt, 0, pkt.length, MDNS_PORT, MDNS_GROUP);
+        }
+      };
+      announce();
+      setInterval(announce, 10_000);
     }
   });
 }

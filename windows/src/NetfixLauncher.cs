@@ -22,6 +22,8 @@ namespace PowerhousePNW.Netfix
         private readonly NotifyIcon _trayIcon;
         private Process _serverProcess;
         private Process _proxyProcess;
+        private System.Threading.Timer _healthTimer;
+        private readonly object _syncLock = new object();
         private readonly string _appBaseDir;
         private readonly string _localAppDataDir;
         private readonly int _port = 3000;
@@ -54,6 +56,9 @@ namespace PowerhousePNW.Netfix
             var browserItem = new ToolStripMenuItem("Open in Web Browser (http://localhost:3000)");
             browserItem.Click += (s, e) => Process.Start(new ProcessStartInfo("http://127.0.0.1:" + _port) { UseShellExecute = true });
 
+            var lanItem = new ToolStripMenuItem("Open LAN URL (http://netfix.local)");
+            lanItem.Click += (s, e) => Process.Start(new ProcessStartInfo("http://netfix.local") { UseShellExecute = true });
+
             var rescanItem = new ToolStripMenuItem("Trigger Active LAN Rescan");
             rescanItem.Click += (s, e) => TriggerLanRescan();
 
@@ -62,6 +67,7 @@ namespace PowerhousePNW.Netfix
 
             menu.Items.Add(openItem);
             menu.Items.Add(browserItem);
+            menu.Items.Add(lanItem);
             menu.Items.Add(rescanItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(quitItem);
@@ -69,7 +75,7 @@ namespace PowerhousePNW.Netfix
             _trayIcon = new NotifyIcon
             {
                 Icon = appIcon,
-                Text = "Netfix \u2014 Powerhouse PNW Network Hub",
+                Text = "Netfix \u2014 Powerhouse PNW Network Hub (http://netfix.local)",
                 ContextMenuStrip = menu,
                 Visible = true
             };
@@ -83,6 +89,7 @@ namespace PowerhousePNW.Netfix
                 WaitForServerReady();
                 CloseSplashScreen();
                 OpenDashboardWindow();
+                _healthTimer = new System.Threading.Timer(__ => EnsureBackendRunning(), null, 10000, 10000);
             });
         }
 
@@ -157,6 +164,23 @@ namespace PowerhousePNW.Netfix
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + "/api/snapshot");
+                req.Timeout = 2500;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return resp.StatusCode == HttpStatusCode.OK;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool IsProxyReachable()
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:3001/");
                 req.Timeout = 1500;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 {
@@ -171,11 +195,13 @@ namespace PowerhousePNW.Netfix
 
         private string ResolveNodeExecutable()
         {
-            string bundledNode = Path.Combine(_appBaseDir, "runtime", "node.exe");
-            if (File.Exists(bundledNode)) return bundledNode;
-
+            // Prefer system Node.js first if installed, as it carries Windows Defender Firewall
+            // Inbound Allow permissions for LAN HTTP (80/3000) and mDNS/LLMNR multicast (5353/5355)
             string programFilesNode = @"C:\Program Files\nodejs\node.exe";
             if (File.Exists(programFilesNode)) return programFilesNode;
+
+            string bundledNode = Path.Combine(_appBaseDir, "runtime", "node.exe");
+            if (File.Exists(bundledNode)) return bundledNode;
 
             return "node.exe";
         }
@@ -193,64 +219,69 @@ namespace PowerhousePNW.Netfix
 
         private void EnsureBackendRunning()
         {
-            if (IsServerReachable())
+            lock (_syncLock)
             {
-                return;
-            }
+                string nodeExe = ResolveNodeExecutable();
 
-            string nodeExe = ResolveNodeExecutable();
-            string serverJs = ResolveServerScript();
-            if (!File.Exists(serverJs))
-            {
-                return;
-            }
-
-            string serverWorkDir = Path.GetDirectoryName(serverJs);
-            string dbPath = Path.Combine(_localAppDataDir, "data", "netfix.db");
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = nodeExe,
-                Arguments = "\"" + serverJs + "\"",
-                WorkingDirectory = serverWorkDir,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            psi.EnvironmentVariables["PORT"] = _port.ToString();
-            psi.EnvironmentVariables["HOSTNAME"] = "0.0.0.0";
-            psi.EnvironmentVariables["NODE_ENV"] = "production";
-            psi.EnvironmentVariables["NETFIX_DB_PATH"] = dbPath;
-            psi.EnvironmentVariables["NETFIX_HOSTNAME"] = Environment.MachineName;
-
-            try
-            {
-                _serverProcess = Process.Start(psi);
-            }
-            catch
-            {
-                // Ignore launch failure if already externally supervised
-            }
-
-            string proxyJs = Path.Combine(_appBaseDir, "app", "scripts", "lan-proxy.mjs");
-            if (File.Exists(proxyJs))
-            {
-                var proxyPsi = new ProcessStartInfo
+                bool serverProcessAlive = _serverProcess != null && !_serverProcess.HasExited;
+                if (!serverProcessAlive && !IsServerReachable())
                 {
-                    FileName = nodeExe,
-                    Arguments = "\"" + proxyJs + "\"",
-                    WorkingDirectory = Path.GetDirectoryName(proxyJs),
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-                try
-                {
-                    _proxyProcess = Process.Start(proxyPsi);
+                    string serverJs = ResolveServerScript();
+                    if (File.Exists(serverJs))
+                    {
+                        string serverWorkDir = Path.GetDirectoryName(serverJs);
+                        string dbPath = Path.Combine(_localAppDataDir, "data", "netfix.db");
+
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = nodeExe,
+                            Arguments = "\"" + serverJs + "\"",
+                            WorkingDirectory = serverWorkDir,
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            WindowStyle = ProcessWindowStyle.Hidden
+                        };
+                        psi.EnvironmentVariables["PORT"] = _port.ToString();
+                        psi.EnvironmentVariables["HOSTNAME"] = "0.0.0.0";
+                        psi.EnvironmentVariables["NODE_ENV"] = "production";
+                        psi.EnvironmentVariables["NETFIX_DB_PATH"] = dbPath;
+                        psi.EnvironmentVariables["NETFIX_HOSTNAME"] = Environment.MachineName;
+
+                        try
+                        {
+                            _serverProcess = Process.Start(psi);
+                        }
+                        catch
+                        {
+                            // Ignore launch failure if already externally supervised
+                        }
+                    }
                 }
-                catch
+
+                bool proxyProcessAlive = _proxyProcess != null && !_proxyProcess.HasExited;
+                if (!proxyProcessAlive && !IsProxyReachable())
                 {
-                    // Ignore
+                    string proxyJs = Path.Combine(_appBaseDir, "app", "scripts", "lan-proxy.mjs");
+                    if (File.Exists(proxyJs))
+                    {
+                        var proxyPsi = new ProcessStartInfo
+                        {
+                            FileName = nodeExe,
+                            Arguments = "\"" + proxyJs + "\"",
+                            WorkingDirectory = Path.GetDirectoryName(proxyJs),
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            WindowStyle = ProcessWindowStyle.Hidden
+                        };
+                        try
+                        {
+                            _proxyProcess = Process.Start(proxyPsi);
+                        }
+                        catch
+                        {
+                            // Ignore
+                        }
+                    }
                 }
             }
         }
@@ -328,6 +359,15 @@ namespace PowerhousePNW.Netfix
         private void ExitApplication()
         {
             _trayIcon.Visible = false;
+            try
+            {
+                if (_healthTimer != null)
+                {
+                    _healthTimer.Dispose();
+                }
+            }
+            catch { }
+
             try
             {
                 if (_serverProcess != null && !_serverProcess.HasExited)
