@@ -19,6 +19,7 @@ import type {
 } from '@/lib/types';
 import { InfoTooltip } from '@/components/ui/InfoTooltip';
 import { MiniSparkline } from '@/components/ui/MiniSparkline';
+import { NetworkAiPromptBar } from '@/components/ai/NetworkAiPromptBar';
 
 function formatSessionSize(mb?: number): string {
   if (!mb) return '—';
@@ -114,6 +115,13 @@ export function MobileDashboard({
 
       {/* Tab Body */}
       <div className="p-4 space-y-3 flex-1">
+        <NetworkAiPromptBar
+          snapshot={snapshot}
+          selectedNodeId={selectedNode.id}
+          onSelectNode={onSelectNode}
+          compact
+        />
+
         {statusMessage && (
           <div className="bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 p-2.5 rounded-lg text-xs">
             {statusMessage}

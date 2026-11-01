@@ -10,7 +10,9 @@ import type {
 } from '@/lib/types';
 import {
   decryptCredentials,
+  decryptSecret,
   encryptCredentials,
+  encryptSecret,
   summarizeCredentials,
 } from '@/lib/crypto/vault';
 
@@ -67,7 +69,40 @@ export class NetfixStore {
         vendor TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        encrypted_value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
+  }
+
+  getSecretSetting(key: string): string | undefined {
+    const row = this.db
+      .prepare('SELECT encrypted_value FROM app_settings WHERE key = ?')
+      .get(key) as { encrypted_value: string } | undefined;
+    if (!row || !row.encrypted_value) return undefined;
+    try {
+      return decryptSecret(row.encrypted_value);
+    } catch {
+      return undefined;
+    }
+  }
+
+  setSecretSetting(key: string, value: string | null): void {
+    if (!value || !value.trim()) {
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(key);
+      return;
+    }
+    const encrypted = encryptSecret(value.trim());
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, encrypted_value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET encrypted_value = excluded.encrypted_value, updated_at = excluded.updated_at`
+      )
+      .run(key, encrypted, Date.now());
   }
 
   getCachedVendor(prefix: string): string | undefined {

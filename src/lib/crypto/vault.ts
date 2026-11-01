@@ -59,14 +59,13 @@ function resolveKeyBuffer(secretKeyHex?: string): Buffer {
   return buf;
 }
 
-export function encryptCredentials(
-  creds: AdapterCredentials,
+export function encryptSecret(
+  plaintext: string,
   secretKeyHex?: string
 ): string {
   const key = resolveKeyBuffer(secretKeyHex);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const plaintext = JSON.stringify(creds);
   const encrypted = Buffer.concat([
     cipher.update(plaintext, 'utf8'),
     cipher.final(),
@@ -75,13 +74,13 @@ export function encryptCredentials(
   return `${iv.toString('hex')}:${authTag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function decryptCredentials(
+export function decryptSecret(
   payload: string,
   secretKeyHex?: string
-): AdapterCredentials {
+): string {
   const [ivHex, tagHex, dataHex] = payload.split(':');
   if (!ivHex || !tagHex || !dataHex) {
-    throw new Error('Invalid encrypted credential payload format');
+    throw new Error('Invalid encrypted secret payload format');
   }
   const key = resolveKeyBuffer(secretKeyHex);
   const decipher = crypto.createDecipheriv(
@@ -94,7 +93,21 @@ export function decryptCredentials(
     decipher.update(Buffer.from(dataHex, 'hex')),
     decipher.final(),
   ]);
-  return JSON.parse(decrypted.toString('utf8')) as AdapterCredentials;
+  return decrypted.toString('utf8');
+}
+
+export function encryptCredentials(
+  creds: AdapterCredentials,
+  secretKeyHex?: string
+): string {
+  return encryptSecret(JSON.stringify(creds), secretKeyHex);
+}
+
+export function decryptCredentials(
+  payload: string,
+  secretKeyHex?: string
+): AdapterCredentials {
+  return JSON.parse(decryptSecret(payload, secretKeyHex)) as AdapterCredentials;
 }
 
 export function summarizeCredentials(

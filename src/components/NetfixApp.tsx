@@ -6,6 +6,7 @@ import type { AdapterCredentials, DashboardSnapshot } from '@/lib/types';
 import { TopologyMap } from '@/components/topology/TopologyMap';
 import { InspectorSidebar } from '@/components/inspector/InspectorSidebar';
 import { MobileDashboard } from '@/components/mobile/MobileDashboard';
+import { NetworkAiPromptBar } from '@/components/ai/NetworkAiPromptBar';
 
 interface NetfixAppProps {
   initialSnapshot: DashboardSnapshot;
@@ -143,6 +144,13 @@ export function NetfixApp({ initialSnapshot }: NetfixAppProps) {
             </button>
           </div>
         </header>
+
+        {/* Interactive Gemini Network AI Prompt Bar */}
+        <NetworkAiPromptBar
+          snapshot={snapshot}
+          selectedNodeId={selectedNode.id}
+          onSelectNode={setSelectedNodeId}
+        />
 
         <main className="grid grid-cols-12 gap-6 flex-1 items-start">
           {/* Left 7 Cols (~60%): Interactive Vertical Topology Tree */}
