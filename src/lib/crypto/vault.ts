@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type { AdapterCredentials, CredentialSummary } from '@/lib/types';
 
@@ -13,10 +14,19 @@ function getOrCreateLocalMasterKeyHex(): string {
     return cachedLocalKeyHex;
   }
 
+  const defaultDataDir =
+    process.platform === 'win32'
+      ? path.join(
+          process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+          'Netfix',
+          'data'
+        )
+      : path.join(process.cwd(), 'data');
+
   const dbPath =
-    process.env.NETFIX_DB_PATH || path.join(process.cwd(), 'data', 'netfix.db');
+    process.env.NETFIX_DB_PATH || path.join(defaultDataDir, 'netfix.db');
   const keyDir =
-    dbPath === ':memory:' ? path.join(process.cwd(), 'data') : path.dirname(dbPath);
+    dbPath === ':memory:' ? defaultDataDir : path.dirname(dbPath);
   const keyFile = path.join(keyDir, '.netfix-master.key');
 
   try {
@@ -33,7 +43,6 @@ function getOrCreateLocalMasterKeyHex(): string {
     cachedLocalKeyHex = generated;
     return generated;
   } catch {
-    // Ephemeral in-memory key if filesystem is read-only
     if (!cachedLocalKeyHex) {
       cachedLocalKeyHex = crypto.randomBytes(32).toString('hex');
     }

@@ -1,12 +1,12 @@
 # Netfix — Powerhouse PNW Network Diagnostics & Topology Hub
 
 [![Powerhouse PNW](https://img.shields.io/badge/Powered%20By-powerhousepnw.com-0ea5e9?style=for-the-badge)](https://powerhousepnw.com)
-![Runtime](https://img.shields.io/badge/Runtime-Podman%20%2B%20Next.js%2015-10b981?style=for-the-badge)
+![Runtime](https://img.shields.io/badge/Runtime-Windows%2011%20%7C%20Podman%20%7C%20Next.js%2015-10b981?style=for-the-badge)
 ![Security](https://img.shields.io/badge/Vault-AES--256--GCM%20Local%20Only-8b5cf6?style=for-the-badge)
 
 **Netfix** is a self-hosted, real-time residential & prosumer network topology, stream telemetry, and automated bottleneck remediation platform engineered for **[powerhousepnw.com](https://powerhousepnw.com)**.
 
-Designed to run continuously inside a local **Podman** container on your host machine (`Hub`) with zero cloud dependencies, Netfix dynamically discovers whatever network it is connected to—mapping your upstream ISP trunk, main WAN gateway, core router, any switches/mesh access points, and all active LAN client devices to give desktop and mobile users on your Wi-Fi an instant, plain-English X-ray of where bandwidth is going and why lag happens.
+Available both as a **native Windows 10/11 desktop application** (ready for the **Microsoft Windows Store**) and as a self-hosted **Podman** container, Netfix dynamically discovers whatever network it is connected to—mapping your upstream ISP trunk, main WAN gateway, core router, any switches/mesh access points, and all active LAN client devices to give desktop and mobile users on your Wi-Fi an instant, plain-English X-ray of where bandwidth is going and why lag happens.
 
 ![Netfix Live Dashboard](docs/images/netfix-dashboard.png)
 
@@ -39,16 +39,37 @@ Your gateway is the single choke point for all internet traffic. Netfix computes
 
 ---
 
+## 🪟 Microsoft Windows Store & Native Desktop Application
+
+Netfix includes a complete native Windows desktop wrapper (`windows/src/NetfixLauncher.cs`), Microsoft Store MSIX Desktop Bridge manifest (`windows/AppxManifest.xml`), Store tile/icon generator (`windows/scripts/generate-assets.ps1`), and silent-capable Win32 Store installer (`windows/src/NetfixSetup.cs`).
+
+### Build the Windows Store Package & Installer
+```powershell
+npm run build:windows
+```
+Or directly via PowerShell:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-windows-store.ps1
+```
+
+### Build Outputs (`dist/windows-store/`)
+- **`NetfixSetup-x64.exe`**: Standalone self-extracting Win32 installer ready for **Microsoft Partner Center (Win32 Store App)** submission and `winget`. Supports interactive GUI setup as well as silent installation (`NetfixSetup-x64.exe /S` or `/silent`).
+- **`PackageLayout/Netfix.exe`**: Native Windows GUI & System Tray application (`Windows.FullTrustApplication`) with single-instance mutex, splash screen, automatic local server lifecycle management, and Edge WebView/App Mode window integration.
+- **`PackageLayout/AppxManifest.xml` & `Assets/`**: Complete MSIX package layout (and `Netfix-1.0.0.0-x64.msix` when `makeappx.exe` from the Windows 10/11 SDK is installed).
+- **Store Sandbox Compliance**: All mutable application data (`netfix.db`, `.netfix-master.key`, and runtime logs) are automatically stored under `%LOCALAPPDATA%\Netfix\data\` so the installation directory under `Program Files\WindowsApps` remains strictly read-only.
+
+---
+
 ## 🔒 Local-Only Security & Credential Vault
 
 Netfix is built with a strict **zero-secrets-in-repo** architecture:
-- All optional hardware login credentials (`SNMP v2c/v3`, `SSH`, `HTTP API`, `UPnP`) are encrypted at rest using **AES-256-GCM** (`src/lib/crypto/vault.ts`) before being written to the local SQLite database (`/data/netfix.db` inside the persistent `netfix_data` Podman volume).
-- The 256-bit master encryption key is generated outside the repository at **`%LOCALAPPDATA%\Netfix\master.key`** and injected into the container at runtime via `--env-file %LOCALAPPDATA%\Netfix\netfix.env`.
+- All optional hardware login credentials (`SNMP v2c/v3`, `SSH`, `HTTP API`, `UPnP`) are encrypted at rest using **AES-256-GCM** (`src/lib/crypto/vault.ts`) before being written to the local SQLite database (`%LOCALAPPDATA%\Netfix\data\netfix.db` on Windows or `/data/netfix.db` inside the persistent `netfix_data` Podman volume).
+- The 256-bit master encryption key is generated outside the repository at **`%LOCALAPPDATA%\Netfix\`** and never exposed via any API.
 - API endpoints (`/api/snapshot`, `/api/credentials`) **never** return plaintext secrets—only masked summaries (`CredentialSummary`).
 
 ---
 
-## 🚀 Quick Start & Auto-Start on Reboot
+## 🚀 Container Deployment (Podman) & Auto-Start on Reboot
 
 ### Provision or Update the Podman Container
 From an elevated PowerShell prompt on your host machine (`Hub`):
@@ -57,13 +78,8 @@ From an elevated PowerShell prompt on your host machine (`Hub`):
 powershell -ExecutionPolicy Bypass -File scripts/provision-podman.ps1
 ```
 
-This script:
-1. Ensures the Podman machine is running and generates your local-only `%LOCALAPPDATA%\Netfix\master.key` if not already present.
-2. Builds `localhost/netfix:latest` from `Containerfile` and starts `netfix-hub` with `--restart=always` and the persistent `netfix_data` volume.
-3. Configures Windows Firewall rules for LAN access and launches `scripts/lan-proxy.mjs` so `http://netfix.local` is immediately reachable from any phone or PC on your network.
-
 ### Automatic Startup on Windows Reboot
-To ensure Netfix starts automatically every time the PC reboots (even before logging in), register the startup task pointing to `scripts/start-netfix.ps1`:
+To ensure Netfix starts automatically every time the PC reboots, run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/start-netfix.ps1

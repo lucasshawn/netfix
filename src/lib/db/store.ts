@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type {
   AdapterCredentials,
@@ -13,14 +14,23 @@ import {
   summarizeCredentials,
 } from '@/lib/crypto/vault';
 
+export function resolveDefaultDbPath(): string {
+  if (process.env.NETFIX_DB_PATH) {
+    return process.env.NETFIX_DB_PATH;
+  }
+  if (process.platform === 'win32') {
+    const localAppData =
+      process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(localAppData, 'Netfix', 'data', 'netfix.db');
+  }
+  return path.join(process.cwd(), 'data', 'netfix.db');
+}
+
 export class NetfixStore {
   private db: Database.Database;
 
   constructor(dbPath?: string) {
-    const resolvedPath =
-      dbPath ||
-      process.env.NETFIX_DB_PATH ||
-      path.join(process.cwd(), 'data', 'netfix.db');
+    const resolvedPath = dbPath || resolveDefaultDbPath();
 
     if (resolvedPath !== ':memory:') {
       fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
