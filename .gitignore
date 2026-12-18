@@ -25,6 +25,7 @@ secrets/
 .env
 .env.*
 !.env.example
+windows/store-identity.local.json
 
 # Brainstorming visual companion session files
 .superpowers/

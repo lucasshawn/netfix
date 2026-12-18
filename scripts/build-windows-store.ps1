@@ -1,19 +1,26 @@
 <#
 .SYNOPSIS
-    Builds the Netfix Windows Desktop Application, MSIX Package Layout, and
-    Microsoft Store Win32 Installer (NetfixSetup-x64.exe).
+    Builds the Netfix Windows Desktop Application, Microsoft Store MSIX Package
+    (Netfix-<Version>-x64.msix), and Win32 Installer (NetfixSetup-x64.exe).
 
 .DESCRIPTION
-    1. Generates Microsoft Store visual assets (PNG tiles & ICO icon).
+    1. Generates Microsoft Store visual assets (PNG tiles & multi-DPI ICO icon).
     2. Builds the Next.js standalone server bundle.
-    3. Assembles the MSIX PackageLayout directory (AppxManifest.xml, Assets, app, runtime).
-    4. Compiles Netfix.exe (native Windows system tray + Edge WebView/App launcher).
-    5. Compiles NetfixSetup-x64.exe (self-extracting Win32 installer supporting /S silent install for Microsoft Store Partner Center & Winget).
-    6. Optionally packs Netfix-1.0.0.0-x64.msix if makeappx.exe (Windows SDK) is installed.
+    3. Assembles the MSIX PackageLayout directory (AppxManifest.xml, Assets, app, runtime)
+       and strips any local dev database/secret files before packaging.
+    4. Optionally stamps Partner Center Identity fields (IdentityName, Publisher, DisplayName, Version)
+       from CLI parameters or windows/store-identity.local.json.
+    5. Compiles Netfix.exe (native Windows system tray + Edge App launcher) and NetfixSetup-x64.exe.
+    6. Packs Netfix-<Version>-x64.msix using Windows SDK makeappx.exe.
 #>
 param(
     [switch]$SkipNextBuild = $false,
-    [switch]$BundleNodeRuntime = $true
+    [switch]$BundleNodeRuntime = $true,
+    [string]$IdentityName = '',
+    [string]$Publisher = '',
+    [string]$PublisherDisplayName = '',
+    [string]$DisplayName = '',
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +34,18 @@ $RuntimeDir = Join-Path $LayoutDir 'runtime'
 Write-Host "=========================================================" -ForegroundColor Cyan
 Write-Host "  Netfix -- Microsoft Windows Store Packaging Pipeline" -ForegroundColor Cyan
 Write-Host "=========================================================" -ForegroundColor Cyan
+
+# Load optional local Partner Center identity overrides (gitignored)
+$LocalIdentityFile = Join-Path $RepoRoot 'windows\store-identity.local.json'
+if (Test-Path $LocalIdentityFile) {
+    Write-Host "  Loading Partner Center identity overrides from windows\store-identity.local.json..." -ForegroundColor DarkGray
+    $localId = Get-Content -Path $LocalIdentityFile -Raw | ConvertFrom-Json
+    if (-not $IdentityName -and $localId.IdentityName) { $IdentityName = $localId.IdentityName }
+    if (-not $Publisher -and $localId.Publisher) { $Publisher = $localId.Publisher }
+    if (-not $PublisherDisplayName -and $localId.PublisherDisplayName) { $PublisherDisplayName = $localId.PublisherDisplayName }
+    if (-not $DisplayName -and $localId.DisplayName) { $DisplayName = $localId.DisplayName }
+    if (-not $Version -and $localId.Version) { $Version = $localId.Version }
+}
 
 # 1. Generate Store visual assets
 Write-Host "`n[1/6] Generating Microsoft Store visual assets & icon..." -ForegroundColor Yellow
@@ -76,13 +95,31 @@ New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
 New-Item -ItemType Directory -Path $AssetsDir -Force | Out-Null
 New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
 
-# Copy AppxManifest.xml & Assets
-Copy-Item -Path (Join-Path $RepoRoot 'windows\AppxManifest.xml') -Destination (Join-Path $LayoutDir 'AppxManifest.xml') -Force
-Copy-Item -Path (Join-Path $RepoRoot 'windows\Assets\*') -Destination $AssetsDir -Recurse -Force
+# Copy AppxManifest.xml & apply any Partner Center identity overrides
+$ManifestOut = Join-Path $LayoutDir 'AppxManifest.xml'
+Copy-Item -Path (Join-Path $RepoRoot 'windows\AppxManifest.xml') -Destination $ManifestOut -Force
+[xml]$manifestXml = Get-Content -Path $ManifestOut -Raw
+if ($IdentityName) { $manifestXml.Package.Identity.Name = $IdentityName }
+if ($Publisher) { $manifestXml.Package.Identity.Publisher = $Publisher }
+if ($Version) { $manifestXml.Package.Identity.Version = $Version }
+if ($PublisherDisplayName) { $manifestXml.Package.Properties.PublisherDisplayName = $PublisherDisplayName }
+if ($DisplayName) {
+    $manifestXml.Package.Properties.DisplayName = $DisplayName
+    $manifestXml.Package.Applications.Application.VisualElements.DisplayName = $DisplayName
+}
+$manifestXml.Save($ManifestOut)
+$EffectiveVersion = $manifestXml.Package.Identity.Version
+$EffectiveIdentity = $manifestXml.Package.Identity.Name
+$EffectivePublisher = $manifestXml.Package.Identity.Publisher
+Write-Host "  Manifest Identity: $EffectiveIdentity v$EffectiveVersion ($EffectivePublisher)" -ForegroundColor DarkGray
+
+# Copy Store Assets (exclude master-icon.png source from packaged Assets)
+Get-ChildItem -Path (Join-Path $RepoRoot 'windows\Assets') -File |
+    Where-Object { $_.Name -ne 'master-icon.png' } |
+    ForEach-Object { Copy-Item -Path $_.FullName -Destination (Join-Path $AssetsDir $_.Name) -Force }
 
 # Copy standalone server files
 Copy-Item -Path (Join-Path $StandaloneAppRoot '*') -Destination $AppDir -Recurse -Force
-# Ensure latest node_modules from standalone root are present
 if ($StandaloneAppRoot -ne $StandaloneDir -and (Test-Path (Join-Path $StandaloneDir 'node_modules'))) {
     $TargetNodeModules = Join-Path $AppDir 'node_modules'
     if (-not (Test-Path $TargetNodeModules)) {
@@ -90,6 +127,14 @@ if ($StandaloneAppRoot -ne $StandaloneDir -and (Test-Path (Join-Path $Standalone
     }
     Copy-Item -Path (Join-Path $StandaloneDir 'node_modules\*') -Destination $TargetNodeModules -Recurse -Force
 }
+
+# Strip any local dev database, master keys, or .env files so Store packages stay 100% clean
+$LocalDataLeak = Join-Path $AppDir 'data'
+if (Test-Path $LocalDataLeak) {
+    Remove-Item -Path $LocalDataLeak -Recurse -Force
+}
+Get-ChildItem -Path $AppDir -Include '*.db', '*.db-wal', '*.db-shm', '.netfix-master.key', '.env', '.env.local' -Recurse -Force -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
 # Copy .next/static into app/.next/static
 $StaticSource = Join-Path $BuildWorkspace '.next\static'
@@ -139,8 +184,8 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $LauncherOut)) {
 }
 Write-Host "  Compiled: $LauncherOut" -ForegroundColor Green
 
-# 5. Build Self-Extracting Win32 Store Installer (NetfixSetup-x64.exe)
-Write-Host "`n[5/6] Building Microsoft Store Win32 Installer (NetfixSetup-x64.exe)..." -ForegroundColor Yellow
+# 5. Build Self-Extracting Win32 Installer (NetfixSetup-x64.exe)
+Write-Host "`n[5/6] Building Win32 Installer (NetfixSetup-x64.exe)..." -ForegroundColor Yellow
 $PayloadZip = Join-Path $DistRoot 'Payload.zip'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($LayoutDir, $PayloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
@@ -160,13 +205,17 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $SetupOut)) {
 Remove-Item -Path $PayloadZip -Force
 Write-Host "  Compiled: $SetupOut" -ForegroundColor Green
 
-# 6. Pack MSIX if Windows SDK makeappx.exe is available
-Write-Host "`n[6/6] Checking for Windows 10/11 SDK makeappx.exe..." -ForegroundColor Yellow
+# 6. Pack MSIX using Windows SDK makeappx.exe
+Write-Host "`n[6/6] Packing Microsoft Store MSIX package with makeappx.exe..." -ForegroundColor Yellow
 $MakeAppx = Get-Command makeappx.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
 if (-not $MakeAppx) {
-    $SdkRoots = @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "${env:ProgramFiles}\Windows Kits\10\bin")
+    $SdkRoots = @(
+        (Join-Path $env:LOCALAPPDATA 'Netfix\tools\sdk-buildtools'),
+        "${env:ProgramFiles(x86)}\Windows Kits\10\bin",
+        "${env:ProgramFiles}\Windows Kits\10\bin"
+    )
     foreach ($root in $SdkRoots) {
-        if (Test-Path $root) {
+        if (Test-Path $root -ErrorAction SilentlyContinue) {
             $found = Get-ChildItem -Path $root -Filter 'makeappx.exe' -Recurse -ErrorAction SilentlyContinue |
                 Where-Object { $_.FullName -match 'x64' } |
                 Sort-Object FullName -Descending |
@@ -179,18 +228,25 @@ if (-not $MakeAppx) {
     }
 }
 
-$MsixOut = Join-Path $DistRoot 'Netfix-1.0.0.0-x64.msix'
+$MsixOut = Join-Path $DistRoot "Netfix-$EffectiveVersion-x64.msix"
 if ($MakeAppx) {
-    Write-Host "  Found makeappx.exe ($MakeAppx) -- packing MSIX..." -ForegroundColor DarkGray
-    & $MakeAppx pack /d $LayoutDir /p $MsixOut /o | Out-Null
+    Write-Host "  Using makeappx.exe: $MakeAppx" -ForegroundColor DarkGray
+    & $MakeAppx pack /d $LayoutDir /p $MsixOut /o
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $MsixOut)) {
+        throw "makeappx.exe failed with exit code $LASTEXITCODE"
+    }
     Write-Host "  Created MSIX: $MsixOut" -ForegroundColor Green
 } else {
-    Write-Host "  makeappx.exe not installed on host; MSIX layout ready at $LayoutDir (and Win32 Store installer ready at $SetupOut)." -ForegroundColor DarkGray
+    Write-Host "  makeappx.exe not found on host; install Windows SDK BuildTools or Windows 11 SDK to emit .msix." -ForegroundColor Yellow
 }
 
 Write-Host "`n=========================================================" -ForegroundColor Green
 Write-Host "  Build Complete!" -ForegroundColor Green
+if (Test-Path $MsixOut) {
+    $msixMb = [Math]::Round((Get-Item $MsixOut).Length / 1MB, 2)
+    Write-Host "  - Store MSIX Package  : $MsixOut ($msixMb MB)" -ForegroundColor Green
+}
 Write-Host "  - Native App Launcher : $LauncherOut" -ForegroundColor Green
-Write-Host "  - Store Win32 Setup   : $SetupOut" -ForegroundColor Green
+Write-Host "  - Win32 Setup         : $SetupOut" -ForegroundColor Green
 Write-Host "  - MSIX Package Layout : $LayoutDir" -ForegroundColor Green
 Write-Host "=========================================================" -ForegroundColor Green
