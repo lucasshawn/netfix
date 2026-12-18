@@ -1,10 +1,19 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { CollectorService } from '@/lib/collector/service';
 import { NetfixStore } from '@/lib/db/store';
 import {
+  AUTO_GEMINI_MODEL,
   askGeminiWithNetworkContext,
   buildNetworkContextPrompt,
+  clearGeminiModelCache,
+  normalizeGeminiModel,
+  rankGeminiModels,
 } from '@/lib/ai/gemini';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  clearGeminiModelCache();
+});
 
 describe('CollectorService & Snapshot Pipeline', () => {
   it('builds a complete DashboardSnapshot with ISP -> Gateway -> Router -> Clients hierarchy and traffic trends', async () => {
@@ -63,5 +72,129 @@ describe('CollectorService & Snapshot Pipeline', () => {
 
     expect(response.answer.length).toBeGreaterThan(40);
     expect(response.contextSummary.nodeCount).toBe(snapshot.nodes.length);
+  });
+
+  it('ranks latest available Gemini models first and upgrades legacy deprecated model IDs to auto', () => {
+    expect(normalizeGeminiModel('gemini-2.5-flash')).toBe(AUTO_GEMINI_MODEL);
+    expect(normalizeGeminiModel('gemini-2.0-flash')).toBe(AUTO_GEMINI_MODEL);
+    expect(normalizeGeminiModel('models/gemini-4-neon')).toBe('gemini-4-neon');
+
+    const ranked = rankGeminiModels([
+      {
+        name: 'models/gemini-2.5-flash',
+        supportedGenerationMethods: ['generateContent'],
+      },
+      {
+        name: 'models/gemini-3.8-flash',
+        supportedGenerationMethods: ['generateContent'],
+      },
+      {
+        name: 'models/gemini-4-carbon',
+        supportedGenerationMethods: ['generateContent'],
+      },
+      {
+        name: 'models/gemini-4-hydrogen',
+        supportedGenerationMethods: ['generateContent'],
+      },
+      {
+        name: 'models/gemini-4-neon',
+        supportedGenerationMethods: ['generateContent'],
+      },
+      {
+        name: 'models/gemini-nano-banana-3',
+        supportedGenerationMethods: ['generateContent'],
+      },
+      {
+        name: 'models/gemini-3-pro-image',
+        supportedGenerationMethods: ['generateContent'],
+      },
+      {
+        name: 'models/text-embedding-004',
+        supportedGenerationMethods: ['embedContent'],
+      },
+    ]);
+
+    expect(ranked).toEqual([
+      'gemini-4-hydrogen',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gemini-3.8-flash',
+      'gemini-2.5-flash',
+    ]);
+  });
+
+  it('dynamically discovers the latest available Gemini model and falls back cleanly on 404', async () => {
+    const store = new NetfixStore(':memory:');
+    const collector = new CollectorService(store);
+    const snapshot = await collector.collectTick();
+
+    const calledUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        calledUrls.push(url);
+
+        if (url.includes('/v1beta/models?')) {
+          return new Response(
+            JSON.stringify({
+              models: [
+                {
+                  name: 'models/gemini-4-hydrogen',
+                  supportedGenerationMethods: ['generateContent'],
+                },
+                {
+                  name: 'models/gemini-4-neon',
+                  supportedGenerationMethods: ['generateContent'],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (url.includes('models/gemini-4-hydrogen:generateContent')) {
+          return new Response('Model temporarily unavailable', { status: 404 });
+        }
+
+        if (url.includes('models/gemini-4-neon:generateContent')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      { text: 'Live Gemini 4 Neon network analysis complete.' },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('Not found', { status: 404 });
+      })
+    );
+
+    const result = await askGeminiWithNetworkContext({
+      question: 'Summarize my network',
+      snapshot,
+      selectedNodeId: 'node-gateway',
+      apiKey: 'AIzaSyFakeKeyForTest12345',
+      model: 'auto',
+    });
+
+    expect(result.provider).toBe('gemini');
+    expect(result.model).toBe('gemini-4-neon');
+    expect(result.answer).toContain('Live Gemini 4 Neon');
+    expect(calledUrls.some((u) => u.includes('/v1beta/models?'))).toBe(true);
+    expect(
+      calledUrls.some((u) => u.includes('models/gemini-4-hydrogen:generateContent'))
+    ).toBe(true);
+    expect(
+      calledUrls.some((u) => u.includes('models/gemini-4-neon:generateContent'))
+    ).toBe(true);
   });
 });

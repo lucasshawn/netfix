@@ -1,4 +1,187 @@
+import crypto from 'crypto';
 import type { DashboardSnapshot, NetworkNode } from '@/lib/types';
+
+export const AUTO_GEMINI_MODEL = 'auto';
+
+export const DEFAULT_GEMINI_FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+] as const;
+
+const LEGACY_DEPRECATED_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite',
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-1.0-pro',
+]);
+
+const EXCLUDED_MODEL_PATTERN =
+  /(embedding|aqa|imagen|veo|lyria|tts|audio|image|vision|robotics|computer-use|deep-research|learnlm|gemma|bison|gecko|nano-banana)/i;
+
+interface CachedModelList {
+  models: string[];
+  fetchedAt: number;
+}
+
+const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
+const modelDiscoveryCache = new Map<string, CachedModelList>();
+
+export function normalizeGeminiModel(model?: string | null): string {
+  const cleaned = (model || '').trim().replace(/^models\//i, '');
+  if (!cleaned || cleaned.toLowerCase() === AUTO_GEMINI_MODEL) {
+    return AUTO_GEMINI_MODEL;
+  }
+  if (LEGACY_DEPRECATED_MODELS.has(cleaned.toLowerCase())) {
+    return AUTO_GEMINI_MODEL;
+  }
+  return cleaned;
+}
+
+function scoreGeminiModel(id: string): number {
+  const lower = id.toLowerCase();
+
+  // Rolling aliases act as reliable fallbacks behind explicit latest-gen models
+  if (lower === 'gemini-flash-latest') return 295_000;
+  if (lower === 'gemini-pro-latest') return 294_000;
+
+  const versionMatch = lower.match(/^gemini-(\d+)(?:\.(\d+))?/);
+  const major = versionMatch ? Number(versionMatch[1]) : 0;
+  const minor = versionMatch && versionMatch[2] ? Number(versionMatch[2]) : 0;
+
+  let tierScore = 20;
+  if (lower.includes('hydrogen')) {
+    tierScore = 50;
+  } else if (lower.includes('neon')) {
+    tierScore = 45;
+  } else if (lower.includes('carbon')) {
+    tierScore = 40;
+  } else if (lower.includes('flash-lite') || lower.includes('8b')) {
+    tierScore = 30;
+  } else if (lower.includes('flash')) {
+    tierScore = 50;
+  } else if (lower.includes('pro')) {
+    tierScore = 42;
+  }
+
+  const isDatedOrPreview =
+    /(-preview|-exp|-\d{2}-\d{2}|-\d{3}$)/i.test(lower);
+  const stabilityScore = isDatedOrPreview ? 0 : 5;
+
+  return major * 100_000 + minor * 10_000 + tierScore * 10 + stabilityScore;
+}
+
+export function rankGeminiModels(
+  rawModels: Array<{
+    name?: string;
+    supportedGenerationMethods?: string[];
+  }>
+): string[] {
+  const eligible = new Set<string>();
+
+  for (const entry of rawModels) {
+    const rawName = (entry.name || '').trim();
+    if (!rawName) continue;
+
+    if (
+      Array.isArray(entry.supportedGenerationMethods) &&
+      !entry.supportedGenerationMethods.includes('generateContent')
+    ) {
+      continue;
+    }
+
+    const id = rawName.replace(/^models\//i, '');
+    if (!/^gemini-/i.test(id)) continue;
+    if (EXCLUDED_MODEL_PATTERN.test(id)) continue;
+
+    eligible.add(id);
+  }
+
+  return Array.from(eligible).sort(
+    (a, b) => scoreGeminiModel(b) - scoreGeminiModel(a)
+  );
+}
+
+export function clearGeminiModelCache(): void {
+  modelDiscoveryCache.clear();
+}
+
+export async function listAvailableGeminiModels(
+  apiKey?: string,
+  options?: { forceRefresh?: boolean }
+): Promise<{ models: string[]; source: 'live' | 'fallback' }> {
+  const trimmedKey = (apiKey || '').trim();
+  if (!trimmedKey) {
+    return {
+      models: [...DEFAULT_GEMINI_FALLBACK_MODELS],
+      source: 'fallback',
+    };
+  }
+
+  const keyHash = crypto
+    .createHash('sha256')
+    .update(trimmedKey)
+    .digest('hex')
+    .slice(0, 16);
+
+  const cached = modelDiscoveryCache.get(keyHash);
+  if (
+    !options?.forceRefresh &&
+    cached &&
+    Date.now() - cached.fetchedAt < MODEL_CACHE_TTL_MS &&
+    cached.models.length > 0
+  ) {
+    return { models: cached.models, source: 'live' };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(
+        trimmedKey
+      )}`;
+      const res = await fetch(url, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as {
+          models?: Array<{
+            name?: string;
+            supportedGenerationMethods?: string[];
+          }>;
+        };
+        const ranked = rankGeminiModels(data.models || []);
+        if (ranked.length > 0) {
+          modelDiscoveryCache.set(keyHash, {
+            models: ranked,
+            fetchedAt: Date.now(),
+          });
+          return { models: ranked, source: 'live' };
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Fall back to curated latest model list
+  }
+
+  return {
+    models: [...DEFAULT_GEMINI_FALLBACK_MODELS],
+    source: 'fallback',
+  };
+}
 
 export interface AiChatMessage {
   role: 'user' | 'assistant';
@@ -302,7 +485,7 @@ export async function askGeminiWithNetworkContext(params: {
     selectedNodeId,
     history = [],
     apiKey,
-    model = 'gemini-2.5-flash',
+    model = AUTO_GEMINI_MODEL,
   } = params;
 
   const contextSummary = summarizeNetworkContext(snapshot, selectedNodeId);
@@ -323,9 +506,18 @@ export async function askGeminiWithNetworkContext(params: {
   }
 
   const trimmedKey = apiKey.trim();
+  const normalizedRequestedModel = normalizeGeminiModel(model);
+  const discovered = await listAvailableGeminiModels(trimmedKey);
+
   const candidateModels = Array.from(
-    new Set([model, 'gemini-2.5-flash', 'gemini-2.0-flash'])
-  );
+    new Set([
+      ...(normalizedRequestedModel !== AUTO_GEMINI_MODEL
+        ? [normalizedRequestedModel]
+        : []),
+      ...discovered.models,
+      ...DEFAULT_GEMINI_FALLBACK_MODELS,
+    ])
+  ).slice(0, 8);
 
   const contents = [
     ...history.slice(-8).map((msg) => ({
@@ -366,7 +558,18 @@ export async function askGeminiWithNetworkContext(params: {
       if (!res.ok) {
         const errBody = await res.text();
         lastError = `Gemini API (${candidateModel}) returned HTTP ${res.status}: ${errBody.slice(0, 220)}`;
-        if (res.status === 404) {
+        const isInvalidKey =
+          res.status === 401 ||
+          /api[_\s-]?key[_\s-]?invalid|invalid api key/i.test(errBody);
+        if (isInvalidKey) {
+          break;
+        }
+        if (
+          res.status === 404 ||
+          res.status === 403 ||
+          res.status === 429 ||
+          res.status === 400
+        ) {
           continue;
         }
         break;

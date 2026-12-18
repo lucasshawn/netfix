@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCollector } from '@/lib/collector/service';
 import {
+  AUTO_GEMINI_MODEL,
   askGeminiWithNetworkContext,
+  listAvailableGeminiModels,
+  normalizeGeminiModel,
   type AiChatMessage,
 } from '@/lib/ai/gemini';
 import type { DashboardSnapshot } from '@/lib/types';
@@ -19,10 +22,12 @@ function resolveGeminiConfig() {
   const store = collector.getStore();
   const vaultKey = store.getSecretSetting('gemini_api_key');
   const envKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  const savedModel =
+  const savedModelRaw =
     store.getSecretSetting('gemini_model') ||
     process.env.GEMINI_MODEL ||
-    'gemini-2.5-flash';
+    AUTO_GEMINI_MODEL;
+
+  const normalizedModel = normalizeGeminiModel(savedModelRaw);
 
   const activeKey = vaultKey || envKey || '';
   const keySource: 'vault' | 'env' | 'none' = vaultKey
@@ -35,19 +40,24 @@ function resolveGeminiConfig() {
     apiKey: activeKey,
     hasApiKey: Boolean(activeKey),
     maskedKeyHint: activeKey ? maskApiKey(activeKey) : undefined,
-    model: savedModel,
+    model: normalizedModel,
     keySource,
   };
 }
 
 export async function GET() {
   const cfg = resolveGeminiConfig();
+  const discovered = await listAvailableGeminiModels(cfg.apiKey);
+
   return NextResponse.json({
     ok: true,
     hasApiKey: cfg.hasApiKey,
     maskedKeyHint: cfg.maskedKeyHint,
     model: cfg.model,
     keySource: cfg.keySource,
+    availableModels: discovered.models,
+    resolvedLatestModel: discovered.models[0],
+    modelDiscoverySource: discovered.source,
   });
 }
 
@@ -64,20 +74,35 @@ export async function PUT(req: NextRequest) {
     if (body.apiKey !== undefined) {
       store.setSecretSetting('gemini_api_key', body.apiKey);
     }
-    if (body.model) {
-      store.setSecretSetting('gemini_model', body.model);
+    if (body.model !== undefined) {
+      store.setSecretSetting('gemini_model', normalizeGeminiModel(body.model));
     }
 
     const cfg = resolveGeminiConfig();
+    const discovered = await listAvailableGeminiModels(cfg.apiKey, {
+      forceRefresh: body.apiKey !== undefined,
+    });
+
+    const selectedLabel =
+      cfg.model === AUTO_GEMINI_MODEL
+        ? `Auto (${discovered.models[0] || 'latest'})`
+        : cfg.model;
+
     return NextResponse.json({
       ok: true,
       hasApiKey: cfg.hasApiKey,
       maskedKeyHint: cfg.maskedKeyHint,
       model: cfg.model,
       keySource: cfg.keySource,
-      message: cfg.hasApiKey
-        ? `Gemini API key encrypted and saved in local AES-256-GCM vault (${cfg.maskedKeyHint})`
-        : 'Gemini API key cleared from local vault',
+      availableModels: discovered.models,
+      resolvedLatestModel: discovered.models[0],
+      modelDiscoverySource: discovered.source,
+      message:
+        body.apiKey === null
+          ? 'Gemini API key cleared from local vault'
+          : cfg.hasApiKey
+            ? `Saved in local AES-256-GCM vault (${cfg.maskedKeyHint} • ${selectedLabel})`
+            : `Model preference saved (${selectedLabel})`,
     });
   } catch (err) {
     return NextResponse.json(
@@ -114,13 +139,17 @@ export async function POST(req: NextRequest) {
     const snapshot = body.snapshot || (await collector.getSnapshot());
     const cfg = resolveGeminiConfig();
 
+    const effectiveModel = body.modelOverride
+      ? normalizeGeminiModel(body.modelOverride)
+      : cfg.model;
+
     const result = await askGeminiWithNetworkContext({
       question,
       snapshot,
       selectedNodeId: body.selectedNodeId,
       history: body.history || [],
       apiKey: body.apiKeyOverride || cfg.apiKey,
-      model: body.modelOverride || cfg.model,
+      model: effectiveModel,
     });
 
     return NextResponse.json({

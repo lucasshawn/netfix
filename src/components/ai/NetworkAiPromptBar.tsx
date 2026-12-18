@@ -51,7 +51,19 @@ export function NetworkAiPromptBar({
 
   const [hasApiKey, setHasApiKey] = useState(false);
   const [maskedKeyHint, setMaskedKeyHint] = useState<string | undefined>();
-  const [model, setModel] = useState('gemini-2.5-flash');
+  const [model, setModel] = useState('auto');
+  const [availableModels, setAvailableModels] = useState<string[]>([
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-carbon',
+    'gemini-3.8-flash',
+    'gemini-3.7-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-flash-latest',
+  ]);
+  const [resolvedLatestModel, setResolvedLatestModel] = useState<string>(
+    'gemini-4-hydrogen'
+  );
   const [showKeyConfig, setShowKeyConfig] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [savingKey, setSavingKey] = useState(false);
@@ -65,6 +77,12 @@ export function NetworkAiPromptBar({
           setHasApiKey(Boolean(data.hasApiKey));
           setMaskedKeyHint(data.maskedKeyHint);
           if (data.model) setModel(data.model);
+          if (Array.isArray(data.availableModels) && data.availableModels.length > 0) {
+            setAvailableModels(data.availableModels);
+          }
+          if (data.resolvedLatestModel) {
+            setResolvedLatestModel(data.resolvedLatestModel);
+          }
         }
       })
       .catch(() => {
@@ -149,18 +167,26 @@ export function NetworkAiPromptBar({
     setSavingKey(true);
     setKeyStatusMsg('');
     try {
+      const payload: { apiKey?: string | null; model: string } = { model };
+      if (apiKeyInput.trim()) {
+        payload.apiKey = apiKeyInput.trim();
+      }
       const res = await fetch('/api/ai/ask', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: apiKeyInput.trim() || null,
-          model,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (data.ok) {
         setHasApiKey(Boolean(data.hasApiKey));
         setMaskedKeyHint(data.maskedKeyHint);
+        if (data.model) setModel(data.model);
+        if (Array.isArray(data.availableModels) && data.availableModels.length > 0) {
+          setAvailableModels(data.availableModels);
+        }
+        if (data.resolvedLatestModel) {
+          setResolvedLatestModel(data.resolvedLatestModel);
+        }
         setApiKeyInput('');
         setKeyStatusMsg(data.message || 'Saved');
         setTimeout(() => {
@@ -172,6 +198,29 @@ export function NetworkAiPromptBar({
       }
     } catch {
       setKeyStatusMsg('Network error saving API key');
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleClearKey = async () => {
+    setSavingKey(true);
+    setKeyStatusMsg('');
+    try {
+      const res = await fetch('/api/ai/ask', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: null, model }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setHasApiKey(false);
+        setMaskedKeyHint(undefined);
+        setApiKeyInput('');
+        setKeyStatusMsg(data.message || 'API key cleared');
+      }
+    } catch {
+      setKeyStatusMsg('Network error clearing API key');
     } finally {
       setSavingKey(false);
     }
@@ -294,7 +343,7 @@ export function NetworkAiPromptBar({
               <KeyRound className="w-3 h-3" />
               <span>
                 {hasApiKey
-                  ? `Gemini Ready (${maskedKeyHint || model})`
+                  ? `Gemini Ready (${model === 'auto' ? resolvedLatestModel : model})`
                   : 'Set Gemini API Key'}
               </span>
             </button>
@@ -424,9 +473,19 @@ export function NetworkAiPromptBar({
                 onChange={(e) => setModel(e.target.value)}
                 className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-400 focus:outline-none"
               >
-                <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
-                <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+                <option value="auto">
+                  Auto — Latest ({resolvedLatestModel})
+                </option>
+                {Array.from(
+                  new Set([
+                    ...availableModels,
+                    ...(model && model !== 'auto' ? [model] : []),
+                  ])
+                ).map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="flex items-center gap-2">
@@ -437,6 +496,16 @@ export function NetworkAiPromptBar({
               >
                 {savingKey ? 'Saving...' : 'Save to Vault'}
               </button>
+              {hasApiKey && (
+                <button
+                  type="button"
+                  disabled={savingKey}
+                  onClick={handleClearKey}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/50 text-slate-300 hover:text-rose-300 transition"
+                >
+                  Clear Key
+                </button>
+              )}
               <a
                 href="https://aistudio.google.com/app/apikey"
                 target="_blank"
@@ -484,7 +553,7 @@ export function NetworkAiPromptBar({
                       {turn.role === 'user'
                         ? 'You'
                         : turn.provider === 'gemini'
-                          ? `Gemini (${turn.model || 'gemini-2.5-flash'})`
+                          ? `Gemini (${turn.model || resolvedLatestModel})`
                           : 'Netfix AI (Live Local Telemetry)'}
                     </span>
                     <span className="text-[10px] text-slate-500 font-mono">
